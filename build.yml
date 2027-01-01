@@ -1,0 +1,55 @@
+name: Build unsigned IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and Swift versions
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos swiftc --version
+
+      - name: Compile and package unsigned IPA
+        run: |
+          set -euxo pipefail
+          rm -rf build DeviceProbe-unsigned.ipa
+          mkdir -p build/Payload/DeviceProbe.app
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc \
+            -O \
+            -parse-as-library \
+            -module-name DeviceProbe \
+            -target arm64-apple-ios16.0 \
+            -sdk "$SDK_PATH" \
+            -framework SwiftUI -framework UIKit -framework Foundation \
+            -framework CFNetwork -framework Network -framework CoreLocation \
+            -framework Photos -framework Contacts -framework EventKit \
+            -framework CoreMotion -framework CoreBluetooth -framework AVFoundation \
+            -framework LocalAuthentication -framework AppTrackingTransparency \
+            -framework AdSupport -framework StoreKit \
+            DeviceProbe.swift \
+            -o build/Payload/DeviceProbe.app/DeviceProbe
+          cp Info.plist build/Payload/DeviceProbe.app/Info.plist
+          printf 'APPL????' > build/Payload/DeviceProbe.app/PkgInfo
+          chmod +x build/Payload/DeviceProbe.app/DeviceProbe
+          plutil -lint build/Payload/DeviceProbe.app/Info.plist
+          file build/Payload/DeviceProbe.app/DeviceProbe
+          cd build
+          zip -r ../DeviceProbe-unsigned.ipa Payload
+          cd ..
+          ls -lh DeviceProbe-unsigned.ipa
+          unzip -l DeviceProbe-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeviceProbe-unsigned
+          path: DeviceProbe-unsigned.ipa
+          if-no-files-found: error
