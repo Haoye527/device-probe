@@ -22,6 +22,13 @@ import LocalAuthentication
 import AppTrackingTransparency
 import AdSupport
 import StoreKit
+import CoreHaptics
+import GameController
+import PassKit
+import UserNotifications
+import DeviceCheck
+import MetricKit
+import CoreTelephony
 
 // MARK: - 小工具
 
@@ -83,6 +90,11 @@ final class ProbeModel: NSObject, ObservableObject, CLLocationManagerDelegate, C
 
     @Published var copiedHint: Bool = false
 
+    // 传感器实时数据（不用授权，CoreMotion 直接给）
+    @Published var sensorText: String = "等待传感器数据…晃一下手机试试"
+    @Published var altitudeText: String = "等待气压计数据…"
+    @Published var notificationText: String = "查询中…"
+
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "deviceprobe.pathmonitor")
 
@@ -91,6 +103,8 @@ final class ProbeModel: NSObject, ObservableObject, CLLocationManagerDelegate, C
     private let pedometer = CMPedometer()
     private var bluetoothManager: CBCentralManager?
     private var discoveredPeripherals: Set<UUID> = []
+    private let motionManager = CMMotionManager()
+    private let altimeter = CMAltimeter()
 
     override init() {
         super.init()
@@ -128,6 +142,67 @@ final class ProbeModel: NSObject, ObservableObject, CLLocationManagerDelegate, C
             }
         }
         pathMonitor.start(queue: pathQueue)
+        startSensors()
+        UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
+            let statusText: String
+            switch settings.authorizationStatus {
+            case .authorized:
+                statusText = "已授权"
+            case .denied:
+                statusText = "已拒绝"
+            case .notDetermined:
+                statusText = "尚未请求"
+            case .provisional:
+                statusText = "临时授权"
+            case .ephemeral:
+                statusText = "临时（App Clip）"
+            @unknown default:
+                statusText = "未知"
+            }
+            DispatchQueue.main.async {
+                self?.notificationText = statusText
+            }
+        }
+    }
+
+    func startSensors() {
+        if motionManager.isDeviceMotionAvailable {
+            motionManager.deviceMotionUpdateInterval = 0.2
+            motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
+                guard let self = self, let motion = motion else { return }
+                let a = motion.userAcceleration
+                let g = motion.gravity
+                let r = motion.rotationRate
+                let att = motion.attitude
+                let mag = motion.magneticField.field
+                let heading = motion.heading
+                self.sensorText = String(
+                    format: "用户加速度 (g)：x %.3f  y %.3f  z %.3f\n重力 (g)：x %.3f  y %.3f  z %.3f\n陀螺仪转速 (rad/s)：x %.3f  y %.3f  z %.3f\n姿态角 (°)：俯仰 %.1f  横滚 %.1f  偏航 %.1f\n磁场 (µT)：x %.1f  y %.1f  z %.1f\n罗盘朝向：%.1f°",
+                    a.x, a.y, a.z,
+                    g.x, g.y, g.z,
+                    r.x, r.y, r.z,
+                    att.pitch * 180 / Double.pi,
+                    att.roll * 180 / Double.pi,
+                    att.yaw * 180 / Double.pi,
+                    mag.x, mag.y, mag.z,
+                    heading
+                )
+            }
+        } else {
+            sensorText = "这台设备没有 DeviceMotion 传感器数据"
+        }
+        if CMAltimeter.isRelativeAltitudeAvailable() {
+            altimeter.startRelativeAltitudeUpdates(to: .main) { [weak self] data, _ in
+                guard let self = self, let data = data else { return }
+                self.altitudeText = String(
+                    format: "相对高度变化：%.2f 米\n气压：%.2f kPa",
+                    data.relativeAltitude.doubleValue,
+                    data.pressure.doubleValue
+                )
+            }
+        } else {
+            altitudeText = "这台设备没有气压计"
+        }
     }
 
     func setResult(_ key: String, _ text: String) {
@@ -693,6 +768,191 @@ func hardwareRows() -> [(String, String)] {
     ]
 }
 
+func sensorCapabilityRows() -> [(String, String)] {
+    let motion = CMMotionManager()
+    let device = UIDevice.current
+    let torch = AVCaptureDevice.default(for: .video)?.hasTorch ?? false
+    let haptics = CHHapticEngine.capabilitiesForHardware()
+    return [
+        ("加速度计", yesNo(motion.isAccelerometerAvailable)),
+        ("陀螺仪", yesNo(motion.isGyroAvailable)),
+        ("磁力计（指南针）", yesNo(motion.isMagnetometerAvailable)),
+        ("姿态融合 DeviceMotion", yesNo(motion.isDeviceMotionAvailable)),
+        ("气压计（相对高度）", yesNo(CMAltimeter.isRelativeAltitudeAvailable())),
+        ("计步器", yesNo(CMPedometer.isStepCountingAvailable())),
+        ("距离估算", yesNo(CMPedometer.isDistanceAvailable())),
+        ("楼层计数", yesNo(CMPedometer.isFloorCountingAvailable())),
+        ("步速", yesNo(CMPedometer.isPaceAvailable())),
+        ("接近传感器", device.userInterfaceIdiom == .phone ? "有（贴耳检测，开启监听后可读状态）" : "无或拿不到"),
+        ("闪光灯", yesNo(torch)),
+        ("触觉反馈 Taptic", yesNo(haptics.supportsHaptics)),
+        ("触觉音频", yesNo(haptics.supportsAudio))
+    ]
+}
+
+func extraEnvironmentRows() -> [(String, String)] {
+    let app = UIApplication.shared
+    let session = AVAudioSession.sharedInstance()
+    let outputs = session.currentRoute.outputs.map { "\($0.portName)（\($0.portType.rawValue)）" }
+    let inputs = session.currentRoute.inputs.map { "\($0.portName)（\($0.portType.rawValue)）" }
+    let inputModes = UITextInputMode.activeInputModes.compactMap { $0.primaryLanguage }
+    let controllers = GCController.controllers().map { $0.vendorName ?? "未知手柄" }
+    let backgroundText: String
+    switch app.backgroundRefreshStatus {
+    case .available:
+        backgroundText = "可用"
+    case .denied:
+        backgroundText = "用户关闭"
+    case .restricted:
+        backgroundText = "受限"
+    @unknown default:
+        backgroundText = "未知"
+    }
+    return [
+        ("音频输出设备", outputs.isEmpty ? "无" : outputs.joined(separator: "、")),
+        ("音频输入设备", inputs.isEmpty ? "无" : inputs.joined(separator: "、")),
+        ("系统音量", "\(Int(session.outputVolume * 100))%"),
+        ("其他 App 正在播放音频", yesNo(session.isOtherAudioPlaying)),
+        ("已启用输入法语言", inputModes.isEmpty ? "拿不到" : inputModes.joined(separator: "、")),
+        ("后台 App 刷新", backgroundText),
+        ("连接的游戏手柄", controllers.isEmpty ? "无" : controllers.joined(separator: "、")),
+        ("外接屏幕数量", "\(UIScreen.screens.count)"),
+        ("引导式访问", yesNo(UIAccessibility.isGuidedAccessEnabled)),
+        ("切换控制", yesNo(UIAccessibility.isSwitchControlRunning)),
+        ("辅助触控", yesNo(UIAccessibility.isAssistiveTouchRunning)),
+        ("反转颜色", yesNo(UIAccessibility.isInvertColorsEnabled)),
+        ("字幕", yesNo(UIAccessibility.isClosedCaptioningEnabled)),
+        ("朗读所选内容", yesNo(UIAccessibility.isSpeakSelectionEnabled)),
+        ("朗读屏幕", yesNo(UIAccessibility.isSpeakScreenEnabled)),
+        ("摇动撤销", yesNo(UIAccessibility.isShakeToUndoEnabled)),
+        ("区分无颜色", yesNo(UIAccessibility.shouldDifferentiateWithoutColor)),
+        ("自动播放视频预览", yesNo(UIAccessibility.isVideoAutoplayEnabled))
+    ]
+}
+
+func appRows() -> [(String, String)] {
+    let bundle = Bundle.main
+    let version = bundle.infoDictionary?["CFBundleShortVersionString"] as? String ?? "未知"
+    let build = bundle.infoDictionary?["CFBundleVersion"] as? String ?? "未知"
+    var installText = "拿不到"
+    if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first,
+       let attrs = try? FileManager.default.attributesOfItem(atPath: docs.path),
+       let created = attrs[.creationDate] as? Date {
+        installText = dateText(created) + "（沙盒创建推算）"
+    }
+    return [
+        ("本 App 名称", bundle.infoDictionary?["CFBundleDisplayName"] as? String ?? bundle.infoDictionary?["CFBundleName"] as? String ?? "未知"),
+        ("Bundle ID", bundle.bundleIdentifier ?? "未知"),
+        ("版本", "\(version)（\(build)）"),
+        ("推算安装时间", installText),
+        ("沙盒路径", NSHomeDirectory())
+    ]
+}
+
+func debuggerAttached() -> Bool {
+    var info = kinfo_proc()
+    var size = MemoryLayout<kinfo_proc>.stride
+    var mib: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()]
+    let result = sysctl(&mib, UInt32(mib.count), &info, &size, nil, 0)
+    if result != 0 {
+        return false
+    }
+    return (info.kp_proc.p_flag & P_TRACED) != 0
+}
+
+func thirdBatchRows(model: ProbeModel) -> [(String, String)] {
+    let pasteboard = UIPasteboard.general
+    let pasteboardTypes = pasteboard.types.isEmpty ? "无" : pasteboard.types.joined(separator: "、")
+    let authContext = LAContext()
+    var authError: NSError?
+    let passcodeSet = authContext.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError)
+    let biometryText: String
+    switch authContext.biometryType {
+    case .faceID:
+        biometryText = "Face ID"
+    case .touchID:
+        biometryText = "Touch ID"
+    case .opticID:
+        biometryText = "Optic ID"
+    case .none:
+        biometryText = "无"
+    @unknown default:
+        biometryText = "未知"
+    }
+    let applePay = PKPaymentAuthorizationViewController.canMakePayments()
+    let applePayCards = PKPaymentAuthorizationViewController.canMakePayments(
+        usingNetworks: [.visa, .masterCard, .chinaUnionPay, .amex]
+    )
+    let fonts = UIFont.familyNames.sorted()
+    let voices = AVSpeechSynthesisVoice.speechVoices()
+    let voiceLanguages = Set(voices.map { $0.language }).sorted()
+    let cameraTypes: [AVCaptureDevice.DeviceType] = [
+        .builtInWideAngleCamera,
+        .builtInUltraWideCamera,
+        .builtInTelephotoCamera,
+        .builtInTrueDepthCamera,
+        .builtInLiDARDepthCamera
+    ]
+    let cameras = AVCaptureDevice.DiscoverySession(
+        deviceTypes: cameraTypes,
+        mediaType: .video,
+        position: .unspecified
+    ).devices.map { $0.localizedName }
+    let jailbreakPaths = [
+        "/Applications/Cydia.app",
+        "/Applications/Sileo.app",
+        "/Library/MobileSubstrate/MobileSubstrate.dylib",
+        "/bin/bash",
+        "/usr/sbin/sshd",
+        "/etc/apt",
+        "/private/var/lib/apt/"
+    ]
+    let jailbreakHits = jailbreakPaths.filter { FileManager.default.fileExists(atPath: $0) }
+    #if targetEnvironment(simulator)
+    let simulatorText = "是（模拟器）"
+    #else
+    let simulatorText = "否（真机）"
+    #endif
+    var safeAreaText = "拿不到"
+    if let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene,
+       let window = scene.windows.first {
+        let insets = window.safeAreaInsets
+        safeAreaText = "上 \(Int(insets.top)) 下 \(Int(insets.bottom)) 左 \(Int(insets.left)) 右 \(Int(insets.right)) pt"
+    }
+    let hourTemplate = DateFormatter.dateFormat(fromTemplate: "j", options: 0, locale: Locale.current) ?? ""
+    let hourText = hourTemplate.contains("a") ? "12 小时制" : "24 小时制"
+    let backgroundRemaining = UIApplication.shared.backgroundTimeRemaining
+    let backgroundText = backgroundRemaining > 100000 ? "前台运行中（不限）" : "\(Int(backgroundRemaining)) 秒"
+    return [
+        ("剪贴板变更计数", "\(pasteboard.changeCount)（复制一次加一，不用读内容就能监测）"),
+        ("剪贴板内容类型", pasteboardTypes),
+        ("剪贴板有文字/图片/链接", "\(yesNo(pasteboard.hasStrings)) / \(yesNo(pasteboard.hasImages)) / \(yesNo(pasteboard.hasURLs))"),
+        ("锁屏密码", passcodeSet ? "已设置" : "未设置或拿不到"),
+        ("生物识别类型", biometryText),
+        ("Apple Pay 可用", yesNo(applePay)),
+        ("Apple Pay 已绑卡", yesNo(applePayCards) + "（只知道绑没绑，不知道卡号）"),
+        ("通知授权状态", model.notificationText),
+        ("后台剩余时间", backgroundText),
+        ("本 App 可用内存", byteText(Int64(os_proc_available_memory()))),
+        ("已安装字体族数量", "\(fonts.count)（字体列表是强设备指纹）"),
+        ("字体列表", fonts.joined(separator: "、")),
+        ("语音合成声音数量", "\(voices.count)，语言 \(voiceLanguages.count) 种"),
+        ("硬件键盘", GCKeyboard.coalesced != nil ? "已连接" : "未连接"),
+        ("鼠标", GCMouse.current != nil ? "已连接" : "未连接"),
+        ("摄像头清单", cameras.isEmpty ? "拿不到" : cameras.joined(separator: "、")),
+        ("越狱痕迹试探", jailbreakHits.isEmpty ? "未发现常见越狱文件" : "发现：" + jailbreakHits.joined(separator: "、")),
+        ("模拟器", simulatorText),
+        ("调试器附加", yesNo(debuggerAttached())),
+        ("App Attest 真机证明", DCAppAttestService.shared.isSupported ? "支持" : "不支持"),
+        ("eSIM 支持", CTCellularPlanProvisioning().supportsCellularPlan() ? "支持" : "不支持或拿不到"),
+        ("安全区边距", safeAreaText),
+        ("时间制式", hourText),
+        ("度量衡", "\(Locale.current.measurementSystem.identifier)"),
+        ("MetricKit 性能报告数", "\(MXMetricManager.shared.pastPayloads.count)"),
+        ("MetricKit 诊断报告数", "\(MXMetricManager.shared.pastDiagnosticPayloads.count)")
+    ]
+}
+
 // MARK: - 网络（重点区）
 
 struct InterfaceInfo {
@@ -907,6 +1167,21 @@ struct ContentView: View {
                 infoSection(title: "设备", rows: deviceRows())
                 infoSection(title: "系统环境", rows: environmentRows(colorScheme: colorScheme))
                 infoSection(title: "硬件状态", rows: hardwareRows())
+
+                Section(header: Text("传感器（实时，不用授权）"),
+                        footer: Text("加速度、陀螺仪、磁力计、气压计都是普通 App 不用申请授权就能直接读的。晃一下手机、转个方向，数字实时变。步态、活动状态、楼层都能从这些数据推出来。")) {
+                    Text(model.sensorText)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                    Text(model.altitudeText)
+                        .font(.system(.footnote, design: .monospaced))
+                        .textSelection(.enabled)
+                }
+
+                infoSection(title: "传感器与硬件能力", rows: sensorCapabilityRows())
+                infoSection(title: "音频、输入法与更多环境", rows: extraEnvironmentRows())
+                infoSection(title: "本 App 自身", rows: appRows())
+                infoSection(title: "第三批：不用授权的检测项", rows: thirdBatchRows(model: model))
                 infoSection(title: "网络（重点）", rows: networkRows(model: model))
 
                 Section(header: Text("公网出口（唯一联网动作）"),
@@ -1019,6 +1294,11 @@ struct ContentView: View {
         parts.append(sectionText(title: "设备", rows: deviceRows()))
         parts.append(sectionText(title: "系统环境", rows: environmentRows(colorScheme: colorScheme)))
         parts.append(sectionText(title: "硬件状态", rows: hardwareRows()))
+        parts.append("【传感器（实时，不用授权）】\n\(model.sensorText)\n\(model.altitudeText)")
+        parts.append(sectionText(title: "传感器与硬件能力", rows: sensorCapabilityRows()))
+        parts.append(sectionText(title: "音频、输入法与更多环境", rows: extraEnvironmentRows()))
+        parts.append(sectionText(title: "本 App 自身", rows: appRows()))
+        parts.append(sectionText(title: "第三批：不用授权的检测项", rows: thirdBatchRows(model: model)))
         parts.append(sectionText(title: "网络（重点）", rows: networkRows(model: model)))
         parts.append("【公网出口】\n\(model.publicIPText)")
         let permissionTitles: [(String, String)] = [
