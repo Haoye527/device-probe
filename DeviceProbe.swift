@@ -167,8 +167,10 @@ final class ProbeModel: NSObject, ObservableObject, CLLocationManagerDelegate, C
 
     func startSensors() {
         if motionManager.isDeviceMotionAvailable {
-            motionManager.deviceMotionUpdateInterval = 0.2
-            motionManager.startDeviceMotionUpdates(to: .main) { [weak self] motion, _ in
+            motionManager.deviceMotionUpdateInterval = 0.5
+            let sensorQueue = OperationQueue()
+            sensorQueue.maxConcurrentOperationCount = 1
+            motionManager.startDeviceMotionUpdates(to: sensorQueue) { [weak self] motion, _ in
                 guard let self = self, let motion = motion else { return }
                 let a = motion.userAcceleration
                 let g = motion.gravity
@@ -176,7 +178,7 @@ final class ProbeModel: NSObject, ObservableObject, CLLocationManagerDelegate, C
                 let att = motion.attitude
                 let mag = motion.magneticField.field
                 let heading = motion.heading
-                self.sensorText = String(
+                let text = String(
                     format: "用户加速度 (g)：x %.3f  y %.3f  z %.3f\n重力 (g)：x %.3f  y %.3f  z %.3f\n陀螺仪转速 (rad/s)：x %.3f  y %.3f  z %.3f\n姿态角 (°)：俯仰 %.1f  横滚 %.1f  偏航 %.1f\n磁场 (µT)：x %.1f  y %.1f  z %.1f\n罗盘朝向：%.1f°",
                     a.x, a.y, a.z,
                     g.x, g.y, g.z,
@@ -187,6 +189,9 @@ final class ProbeModel: NSObject, ObservableObject, CLLocationManagerDelegate, C
                     mag.x, mag.y, mag.z,
                     heading
                 )
+                DispatchQueue.main.async {
+                    self.sensorText = text
+                }
             }
         } else {
             sensorText = "这台设备没有 DeviceMotion 传感器数据"
@@ -768,7 +773,13 @@ func hardwareRows() -> [(String, String)] {
     ]
 }
 
+let cachedSensorCapabilityRows: [(String, String)] = computeSensorCapabilityRows()
+
 func sensorCapabilityRows() -> [(String, String)] {
+    return cachedSensorCapabilityRows
+}
+
+func computeSensorCapabilityRows() -> [(String, String)] {
     let motion = CMMotionManager()
     let device = UIDevice.current
     let torch = AVCaptureDevice.default(for: .video)?.hasTorch ?? false
@@ -860,7 +871,18 @@ func debuggerAttached() -> Bool {
     return (info.kp_proc.p_flag & P_TRACED) != 0
 }
 
+let cachedThirdBatchRows: [(String, String)] = computeThirdBatchRows()
+
 func thirdBatchRows(model: ProbeModel) -> [(String, String)] {
+    return cachedThirdBatchRows.map { pair in
+        if pair.0 == "通知授权状态" {
+            return (pair.0, model.notificationText)
+        }
+        return pair
+    }
+}
+
+func computeThirdBatchRows() -> [(String, String)] {
     let pasteboard = UIPasteboard.general
     let pasteboardTypes = pasteboard.types.isEmpty ? "无" : pasteboard.types.joined(separator: "、")
     let authContext = LAContext()
@@ -931,11 +953,11 @@ func thirdBatchRows(model: ProbeModel) -> [(String, String)] {
         ("生物识别类型", biometryText),
         ("Apple Pay 可用", yesNo(applePay)),
         ("Apple Pay 已绑卡", yesNo(applePayCards) + "（只知道绑没绑，不知道卡号）"),
-        ("通知授权状态", model.notificationText),
+        ("通知授权状态", "查询中…"),
         ("后台剩余时间", backgroundText),
         ("本 App 可用内存", byteText(Int64(os_proc_available_memory()))),
         ("已安装字体族数量", "\(fonts.count)（字体列表是强设备指纹）"),
-        ("字体列表", fonts.joined(separator: "、")),
+        ("字体列表（前 30 个）", fonts.prefix(30).joined(separator: "、")),
         ("语音合成声音数量", "\(voices.count)，语言 \(voiceLanguages.count) 种"),
         ("硬件键盘", GCKeyboard.coalesced != nil ? "已连接" : "未连接"),
         ("鼠标", GCMouse.current != nil ? "已连接" : "未连接"),
