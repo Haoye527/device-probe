@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: macos-latest
@@ -56,3 +59,11 @@ jobs:
           name: DeviceProbe-unsigned
           path: DeviceProbe-unsigned.ipa
           if-no-files-found: error
+
+      - name: Publish IPA as release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "build-${{ github.run_number }}" DeviceProbe-unsigned.ipa \
+            --title "DeviceProbe build ${{ github.run_number }}" \
+            --notes "Unsigned IPA, sign before installing."
