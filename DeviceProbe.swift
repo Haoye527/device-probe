@@ -1157,6 +1157,100 @@ func unreachableRows() -> [(String, String)] {
     ]
 }
 
+// MARK: - 分析
+
+func analysisRows(model: ProbeModel) -> [(String, String)] {
+    let interfaces = allInterfaces()
+    let utun = interfaces.filter { $0.name.hasPrefix("utun") && $0.family == "IPv4" }
+    let vpnText: String
+    if let first = utun.first {
+        vpnText = "开着（\(first.name)=\(first.address)）。任何 App 不用授权就能看到这条隧道，住宅出口也藏不住它，只能骗过服务器端的 IP 检查。"
+    } else {
+        vpnText = "没检测到 utun 隧道，App 看不到 VPN 痕迹（服务器仍能看出口 IP）。"
+    }
+
+    var chinaSignals: [String] = []
+    let tz = TimeZone.current.identifier
+    if tz.hasPrefix("Asia/Shanghai") || tz.hasPrefix("Asia/Chongqing") || tz.hasPrefix("Asia/Urumqi") || tz.hasPrefix("Asia/Harbin") {
+        chinaSignals.append("时区 \(tz)")
+    }
+    if Locale.preferredLanguages.first?.hasPrefix("zh") == true {
+        chinaSignals.append("首选语言中文")
+    }
+    let inputLanguages = UITextInputMode.activeInputModes.compactMap { $0.primaryLanguage }
+    if inputLanguages.contains(where: { $0.hasPrefix("zh") }) {
+        chinaSignals.append("启用了中文输入法")
+    }
+    if Locale.current.region?.identifier == "CN" {
+        chinaSignals.append("区域设置 CN")
+    }
+    let storefront = SKPaymentQueue.default().storefront?.countryCode ?? ""
+    if storefront == "CHN" {
+        chinaSignals.append("App Store 中国区")
+    }
+    let fontFamilies = UIFont.familyNames
+    let chineseFonts = fontFamilies.filter { $0.contains("PingFang") || $0.contains("Heiti") || $0.contains("Songti") || $0.contains("Kaiti") }
+    if !chineseFonts.isEmpty {
+        chinaSignals.append("装有中文字体（\(chineseFonts.joined(separator: "、"))）")
+    }
+    let chinaLevel: String
+    if chinaSignals.count >= 4 {
+        chinaLevel = "强"
+    } else if chinaSignals.count >= 2 {
+        chinaLevel = "中"
+    } else {
+        chinaLevel = "弱"
+    }
+    let chinaText = "\(chinaSignals.count) 项（\(chinaLevel)）：\(chinaSignals.isEmpty ? "无" : chinaSignals.joined(separator: "；"))。这就是 Claude 那类探针在手机端拼的东西——不用定位，信号够多就能判定中国用户，VPN 换出口也改不掉这些本地信号。"
+
+    let screen = UIScreen.main
+    let fingerprintText = "机型标识 + 屏幕 \(Int(screen.bounds.width))×\(Int(screen.bounds.height))pt @\(screen.scale) + \(fontFamilies.count) 个字体族 + 存储容量 + 电池状态，组合起来在同型号手机里也很难撞车。IDFV 对同一开发者的 App 长期不变，删 App 重装会换；IDFA 要你点允许跟踪才有值。"
+
+    let attText: String
+    switch ATTrackingManager.trackingAuthorizationStatus {
+    case .authorized:
+        attText = "已允许跟踪，IDFA 可被读取，跨 App 追踪的门开着。"
+    case .denied:
+        attText = "已拒绝跟踪，IDFA 是一串零，跨 App 追踪被堵。"
+    case .restricted:
+        attText = "跟踪受限，IDFA 不可用。"
+    case .notDetermined:
+        attText = "还没问过跟踪授权，IDFA 目前是一串零。"
+    @unknown default:
+        attText = "跟踪状态未知。"
+    }
+
+    let locationStatus = CLLocationManager().authorizationStatus
+    let locationText: String
+    switch locationStatus {
+    case .authorizedAlways:
+        locationText = "本 App 有始终定位权限（演示用，别的 App 拿到这个就能后台追踪）。"
+    case .authorizedWhenInUse:
+        locationText = "本 App 有使用期间定位权限。"
+    case .denied, .restricted:
+        locationText = "本 App 定位被拒。"
+    case .notDetermined:
+        locationText = "本 App 还没请求定位。"
+    @unknown default:
+        locationText = "定位状态未知。"
+    }
+
+    let sensorText = "加速度、陀螺仪、磁力计、气压计全部不用授权，任何 App 打开就能读，能推步态、活动状态、楼层和朝向。步数和活动类型才需要运动授权。"
+    let clipboardText = "剪贴板变更计数现在是 \(UIPasteboard.general.changeCount)。App 不用读内容，光盯这个数字就知道你刚复制过东西；真读内容时 iOS 会弹提示。"
+    let overallText = "不用任何授权，一个普通 App 已经能拼出：机型、系统、屏幕、时区语言输入法、字体指纹、VPN 是否开着、局域网 IP、传感器实时数据。再拿到定位/相册/通讯录任意一项，画像就完整了。防线在授权弹窗那一关：不熟的 App 定位给「使用期间」、相册给「有限访问」、跟踪一律拒绝。"
+
+    return [
+        ("VPN 是否暴露", vpnText),
+        ("中国用户信号", chinaText),
+        ("设备指纹强度", fingerprintText),
+        ("跨 App 跟踪", attText),
+        ("定位权限", locationText),
+        ("传感器暴露", sensorText),
+        ("剪贴板监测", clipboardText),
+        ("总评", overallText)
+    ]
+}
+
 // MARK: - 界面
 
 @main
@@ -1188,6 +1282,7 @@ struct ContentView: View {
                     }
                 }
 
+                infoSection(title: "分析（结论）", rows: analysisRows(model: model))
                 infoSection(title: "设备", rows: deviceRows())
                 infoSection(title: "系统环境", rows: environmentRows(colorScheme: colorScheme))
                 infoSection(title: "硬件状态", rows: hardwareRows())
@@ -1315,6 +1410,7 @@ struct ContentView: View {
     func buildAllText() -> String {
         var parts: [String] = []
         parts.append("信息自测结果（\(dateText(Date()))）")
+        parts.append(sectionText(title: "分析（结论）", rows: analysisRows(model: model)))
         parts.append(sectionText(title: "设备", rows: deviceRows()))
         parts.append(sectionText(title: "系统环境", rows: environmentRows(colorScheme: colorScheme)))
         parts.append(sectionText(title: "硬件状态", rows: hardwareRows()))
