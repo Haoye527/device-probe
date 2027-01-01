@@ -34,6 +34,9 @@ jobs:
             -framework CoreMotion -framework CoreBluetooth -framework AVFoundation \
             -framework LocalAuthentication -framework AppTrackingTransparency \
             -framework AdSupport -framework StoreKit \
+            -framework CoreHaptics -framework GameController \
+            -framework PassKit -framework UserNotifications \
+            -framework DeviceCheck -framework MetricKit -framework CoreTelephony \
             DeviceProbe.swift \
             -o build/Payload/DeviceProbe.app/DeviceProbe
           cp Info.plist build/Payload/DeviceProbe.app/Info.plist
