@@ -94,6 +94,8 @@ final class ProbeModel: NSObject, ObservableObject, CLLocationManagerDelegate, C
     @Published var sensorText: String = "等待传感器数据…晃一下手机试试"
     @Published var altitudeText: String = "等待气压计数据…"
     @Published var notificationText: String = "查询中…"
+    @Published var capabilityRows: [(String, String)] = [("加载中", "启动后计算…")]
+    @Published var thirdRows: [(String, String)] = [("加载中", "启动后计算…")]
 
     private let pathMonitor = NWPathMonitor()
     private let pathQueue = DispatchQueue(label: "deviceprobe.pathmonitor")
@@ -143,6 +145,14 @@ final class ProbeModel: NSObject, ObservableObject, CLLocationManagerDelegate, C
         }
         pathMonitor.start(queue: pathQueue)
         startSensors()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.8) { [weak self] in
+            guard let self = self else { return }
+            self.capabilityRows = computeSensorCapabilityRows()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self = self else { return }
+                self.thirdRows = computeThirdBatchRows()
+            }
+        }
         UNUserNotificationCenter.current().getNotificationSettings { [weak self] settings in
             let statusText: String
             switch settings.authorizationStatus {
@@ -773,12 +783,6 @@ func hardwareRows() -> [(String, String)] {
     ]
 }
 
-let cachedSensorCapabilityRows: [(String, String)] = computeSensorCapabilityRows()
-
-func sensorCapabilityRows() -> [(String, String)] {
-    return cachedSensorCapabilityRows
-}
-
 func computeSensorCapabilityRows() -> [(String, String)] {
     let motion = CMMotionManager()
     let device = UIDevice.current
@@ -871,10 +875,8 @@ func debuggerAttached() -> Bool {
     return (info.kp_proc.p_flag & P_TRACED) != 0
 }
 
-let cachedThirdBatchRows: [(String, String)] = computeThirdBatchRows()
-
 func thirdBatchRows(model: ProbeModel) -> [(String, String)] {
-    return cachedThirdBatchRows.map { pair in
+    return model.thirdRows.map { pair in
         if pair.0 == "通知授权状态" {
             return (pair.0, model.notificationText)
         }
@@ -1200,7 +1202,7 @@ struct ContentView: View {
                         .textSelection(.enabled)
                 }
 
-                infoSection(title: "传感器与硬件能力", rows: sensorCapabilityRows())
+                infoSection(title: "传感器与硬件能力", rows: model.capabilityRows)
                 infoSection(title: "音频、输入法与更多环境", rows: extraEnvironmentRows())
                 infoSection(title: "本 App 自身", rows: appRows())
                 infoSection(title: "第三批：不用授权的检测项", rows: thirdBatchRows(model: model))
@@ -1317,7 +1319,7 @@ struct ContentView: View {
         parts.append(sectionText(title: "系统环境", rows: environmentRows(colorScheme: colorScheme)))
         parts.append(sectionText(title: "硬件状态", rows: hardwareRows()))
         parts.append("【传感器（实时，不用授权）】\n\(model.sensorText)\n\(model.altitudeText)")
-        parts.append(sectionText(title: "传感器与硬件能力", rows: sensorCapabilityRows()))
+        parts.append(sectionText(title: "传感器与硬件能力", rows: model.capabilityRows))
         parts.append(sectionText(title: "音频、输入法与更多环境", rows: extraEnvironmentRows()))
         parts.append(sectionText(title: "本 App 自身", rows: appRows()))
         parts.append(sectionText(title: "第三批：不用授权的检测项", rows: thirdBatchRows(model: model)))
