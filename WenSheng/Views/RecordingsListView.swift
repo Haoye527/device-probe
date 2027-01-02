@@ -2,18 +2,22 @@ import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
 
+/// 「时间线」页面：顶部「时间线 + 回今天」+ 一周日期条，下方展示 AI 智能命名的录音条目并支持独立不截断筛选。
 struct RecordingsListView: View {
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var recorder: AudioRecorderService
     @EnvironmentObject private var modelManager: ModelDownloadManager
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
 
-    @Query(sort: \RecordingItem.createdAt, order: .reverse) private var recordings: [RecordingItem]
+    @Query(sort: \RecordingItem.createdAt, order: .reverse) private var allRecordings: [RecordingItem]
 
     @AppStorage("prefer_clock_time") private var preferClockTime = true
     @AppStorage("group_recordings_by_time") private var groupByTime = true
+    @State private var selectedDate = Date()
+    @State private var filterBySelectedDate = false
     @State private var searchText = ""
-    @State private var selectedCategoryFilter = "全部"
+    @State private var selectedScope = "全部"
+    @State private var selectedCategoryFilter = "全部分类"
     @State private var showImporter = false
     @State private var importError: String?
     @State private var hasPerformedLaunchRecovery = false
@@ -24,19 +28,35 @@ struct RecordingsListView: View {
         let items: [RecordingItem]
     }
 
+    private var activeRecordings: [RecordingItem] {
+        allRecordings.filter { !$0.isDeleted }
+    }
+
+    private var activeDayKeys: Set<String> {
+        Set(activeRecordings.map { dayKeyString(for: $0.createdAt) })
+    }
+
     private var filteredRecordings: [RecordingItem] {
-        recordings.filter { item in
-            let categoryOK: Bool
-            switch selectedCategoryFilter {
-            case "全部":
-                categoryOK = true
-            case "仅标星":
-                categoryOK = item.isStarred
-            default:
-                categoryOK = item.category == selectedCategoryFilter
+        let cal = Calendar.current
+        return activeRecordings.filter { item in
+            if filterBySelectedDate && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                guard cal.isDate(item.createdAt, inSameDayAs: selectedDate) else { return false }
             }
-            guard categoryOK else { return false }
-            return searchText.isEmpty || item.matchesSearch(searchText)
+
+            switch selectedScope {
+            case "仅标星":
+                guard item.isStarred else { return false }
+            default:
+                break
+            }
+
+            if selectedCategoryFilter != "全部分类" {
+                guard item.category == selectedCategoryFilter else { return false }
+            }
+
+            let trimmedSearch = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmedSearch.isEmpty { return true }
+            return item.matchesSearch(trimmedSearch, titleOnly: selectedScope == "仅标题")
         }
     }
 
@@ -88,45 +108,18 @@ struct RecordingsListView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                PrimaryTabHeader(title: "闻声") {
-                    HStack(spacing: 2) {
-                        Menu {
-                            Toggle(isOn: $groupByTime) {
-                                Label("按时间分组", systemImage: "calendar")
-                            }
-                            Toggle(isOn: $preferClockTime) {
-                                Label("显示真实录制时刻", systemImage: "clock")
-                            }
-                        } label: {
-                            Image(systemName: "line.3.horizontal.decrease.circle")
-                                .font(.body.weight(.medium))
-                                .frame(width: 36, height: 34)
-                                .contentShape(Rectangle())
-                        }
-
-                        Divider()
-                            .frame(height: 18)
-
-                        Button {
-                            showImporter = true
-                        } label: {
-                            Image(systemName: "square.and.arrow.down")
-                                .font(.body.weight(.medium))
-                                .frame(width: 36, height: 34)
-                                .contentShape(Rectangle())
-                        }
-                        .accessibilityLabel("导入音频")
+                timelineHeader
+                WeekDateStrip(selectedDate: $selectedDate, activeDayKeys: activeDayKeys)
+                    .padding(.horizontal, 16)
+                    .padding(.bottom, 8)
+                    .onChange(of: selectedDate) { _, _ in
+                        filterBySelectedDate = true
                     }
-                    .padding(.horizontal, 4)
-                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                    .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
-                    .foregroundStyle(.primary)
-                }
                 searchBar
-                categoryFilterBar
+                filterRows
                 recordingList
             }
-            .background(Color(.systemGroupedBackground))
+            .background(AppTheme.pageBackground)
             .toolbar(.hidden, for: .navigationBar)
             .fileImporter(
                 isPresented: $showImporter,
@@ -150,14 +143,89 @@ struct RecordingsListView: View {
         }
     }
 
+    private var timelineHeader: some View {
+        HStack(alignment: .center, spacing: 10) {
+            Text("时间线")
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    selectedDate = Date()
+                    filterBySelectedDate = true
+                }
+            } label: {
+                Text("回今天")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(Calendar.current.isDateInToday(selectedDate) && filterBySelectedDate ? AppTheme.inkForeground : Color.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(
+                        Calendar.current.isDateInToday(selectedDate) && filterBySelectedDate
+                        ? AppTheme.ink
+                        : AppTheme.cardSurface,
+                        in: Capsule()
+                    )
+                    .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 2) {
+                Menu {
+                    Toggle(isOn: $filterBySelectedDate) {
+                        Label("仅看所选日期", systemImage: "calendar.badge.clock")
+                    }
+                    Toggle(isOn: $groupByTime) {
+                        Label("按时间分组", systemImage: "calendar")
+                    }
+                    Toggle(isOn: $preferClockTime) {
+                        Label("显示真实录制时刻", systemImage: "clock")
+                    }
+                } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                        .font(.body.weight(.medium))
+                        .frame(width: 36, height: 34)
+                        .contentShape(Rectangle())
+                }
+
+                Divider()
+                    .frame(height: 18)
+
+                Button {
+                    showImporter = true
+                } label: {
+                    Image(systemName: "square.and.arrow.down")
+                        .font(.body.weight(.medium))
+                        .frame(width: 36, height: 34)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("导入音频")
+            }
+            .padding(.horizontal, 4)
+            .background(AppTheme.cardSurface, in: Capsule())
+            .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+            .foregroundStyle(.primary)
+        }
+        .frame(minHeight: 40)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+    }
+
     private var searchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
                 .font(.subheadline)
                 .foregroundStyle(.secondary)
-            TextField("搜索标题、原话或说话人...", text: $searchText)
-                .font(.subheadline)
-                .submitLabel(.search)
+            TextField(
+                selectedScope == "仅标题" ? "仅搜索标题关键词..." : "搜索标题、原话或说话人...",
+                text: $searchText
+            )
+            .font(.subheadline)
+            .submitLabel(.search)
             if !searchText.isEmpty {
                 Button {
                     searchText = ""
@@ -171,61 +239,113 @@ struct RecordingsListView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(AppTheme.cardSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .padding(.horizontal, 16)
-        .padding(.bottom, 4)
+        .padding(.bottom, 6)
     }
 
-    private var categoryFilterBar: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(RecordingCategory.filterChips, id: \.self) { chip in
-                    let selected = selectedCategoryFilter == chip
+    /// 拆分为「范围 + 日期开关」与「可横滑分类胶囊」两行，彻底避免右侧选项被截断。
+    private var filterRows: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(RecordingCategory.scopeChips, id: \.self) { scope in
+                        let selected = selectedScope == scope
+                        Button {
+                            selectedScope = scope
+                        } label: {
+                            Text(scope)
+                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(selected ? AppTheme.ink : AppTheme.cardSurface, in: Capsule())
+                                .foregroundStyle(selected ? AppTheme.inkForeground : Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+
+                    Divider()
+                        .frame(height: 14)
+
                     Button {
-                        selectedCategoryFilter = chip
+                        withAnimation(.easeInOut(duration: 0.15)) {
+                            filterBySelectedDate.toggle()
+                        }
                     } label: {
-                        Text(chip)
-                            .font(.caption.weight(selected ? .semibold : .regular))
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                        Text(filterBySelectedDate ? "仅看当日" : "全部日期")
+                            .font(.caption.weight(.medium))
+                            .fixedSize(horizontal: true, vertical: false)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 5)
                             .background(
-                                selected ? Color.accentColor : Color(.secondarySystemGroupedBackground),
+                                filterBySelectedDate ? AppTheme.accent.opacity(0.14) : AppTheme.cardSurface,
                                 in: Capsule()
                             )
-                            .foregroundStyle(selected ? Color.white : Color.primary)
+                            .foregroundStyle(filterBySelectedDate ? AppTheme.accent : Color.secondary)
                     }
                     .buttonStyle(.plain)
                 }
+                .padding(.horizontal, 16)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 8)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(RecordingCategory.categoryChips, id: \.self) { chip in
+                        let selected = selectedCategoryFilter == chip
+                        Button {
+                            selectedCategoryFilter = chip
+                        } label: {
+                            Text(chip)
+                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .fixedSize(horizontal: true, vertical: false)
+                                .padding(.horizontal, 11)
+                                .padding(.vertical, 5)
+                                .background(
+                                    selected ? AppTheme.accent : AppTheme.cardSurface,
+                                    in: Capsule()
+                                )
+                                .foregroundStyle(selected ? Color.white : Color.primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
         }
+        .padding(.bottom, 6)
     }
 
     @ViewBuilder
     private var recordingList: some View {
         List {
-            if !recordings.isEmpty {
-                Section {
-                    RecordingStatsCard(recordings: recordings)
-                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
-                        .listRowBackground(Color.clear)
-                }
-            }
-
             if groupedSections.isEmpty {
-                if recordings.isEmpty {
+                if activeRecordings.isEmpty {
                     ContentUnavailableView(
                         "还没有语音记录",
                         systemImage: "waveform",
-                        description: Text("点击底部「录音」标签开始录制，或右上角导入音频文件")
+                        description: Text("前往「录音」标签开始录制，或点击右上角导入音频文件")
                     )
+                    .listRowBackground(Color.clear)
                 } else {
-                    ContentUnavailableView(
-                        "当前筛选下暂无记录",
-                        systemImage: "magnifyingglass",
-                        description: Text("可切换上方分类胶囊或清空搜索关键词")
-                    )
+                    VStack(spacing: 10) {
+                        ContentUnavailableView(
+                            filterBySelectedDate ? "当天暂无录音" : "当前筛选下暂无记录",
+                            systemImage: "magnifyingglass",
+                            description: Text(filterBySelectedDate ? "点击下方按钮可切回查看全部历史日期" : "可切换上方范围/分类胶囊或清空搜索词")
+                        )
+                        if filterBySelectedDate {
+                            Button("查看全部日期") {
+                                withAnimation(.easeInOut(duration: 0.15)) {
+                                    filterBySelectedDate = false
+                                }
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .tint(AppTheme.ink)
+                            .controlSize(.small)
+                        }
+                    }
+                    .listRowBackground(Color.clear)
                 }
             } else {
                 ForEach(groupedSections) { section in
@@ -240,9 +360,9 @@ struct RecordingsListView: View {
                     }
                 }
 
-                // 底部留白，避免最后几条记录被底部悬浮 TabBar / 后台转写条遮挡
+                // 底部留白，避免最后几条记录被底部 TabBar / 悬浮 HUD 遮挡
                 Color.clear
-                    .frame(height: queueManager.isBusy ? 148 : 84)
+                    .frame(height: queueManager.hasBottomHUD ? 148 : 84)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
@@ -267,20 +387,29 @@ struct RecordingsListView: View {
             } label: {
                 Label(starTitle, systemImage: starIcon)
             }
-            .tint(.yellow)
+            .tint(AppTheme.accent)
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                deleteRecording(item)
+                softDeleteRecording(item)
             } label: {
-                Label("删除", systemImage: "trash")
+                Label("移至最近删除", systemImage: "trash")
             }
         }
         .contextMenu {
-            Button {
-                UIPasteboard.general.string = item.fullTranscript
-            } label: {
-                Label("复制全文", systemImage: "doc.on.doc")
+            if item.hasValidTranscript {
+                Button {
+                    UIPasteboard.general.string = item.fullTranscript
+                } label: {
+                    Label("复制全文", systemImage: "doc.on.doc")
+                }
+            }
+            if item.transcriptionStatus == .failed {
+                Button {
+                    queueManager.enqueue(item: item, modelManager: modelManager)
+                } label: {
+                    Label("重新转写", systemImage: "arrow.clockwise")
+                }
             }
             Button {
                 item.isStarred.toggle()
@@ -301,29 +430,27 @@ struct RecordingsListView: View {
                 Label("设置分类", systemImage: "folder")
             }
             Button(role: .destructive) {
-                deleteRecording(item)
+                softDeleteRecording(item)
             } label: {
-                Label("删除记录", systemImage: "trash")
+                Label("移至最近删除", systemImage: "trash")
             }
         }
     }
 
-    private func deleteRecording(_ item: RecordingItem) {
-        if let url = item.audioFileURL {
-            try? FileManager.default.removeItem(at: url)
-        }
-        modelContext.delete(item)
+    private func softDeleteRecording(_ item: RecordingItem) {
+        item.isDeleted = true
+        item.deletedAt = Date()
         try? modelContext.save()
     }
 
     private func recoverInterruptedWork() async {
-        // 1. 恢复断点：将因强退中断的千问长音频任务重新加入轮询，避免重复上传计费
-        for item in recordings where !item.activeQwenTaskID.isEmpty {
+        // 1. 恢复断点：将因强退中断的千问长音频任务重新加入轮询
+        for item in activeRecordings where !item.activeQwenTaskID.isEmpty {
             queueManager.enqueue(item: item, modelManager: modelManager)
         }
 
-        // 2. 扫描孤儿录音文件（断电/强退导致未及时写入数据库的录音）
-        let knownNames = Set(recordings.compactMap { $0.audioFileName })
+        // 2. 扫描孤儿录音文件（包含已软删除的已知文件名，避免误把回收站里的文件当孤儿恢复）
+        let knownNames = Set(allRecordings.compactMap { $0.audioFileName })
         let orphans = await recorder.discoverOrphanedAudioFiles(excluding: knownNames)
         guard !orphans.isEmpty else { return }
 
@@ -372,6 +499,19 @@ struct RecordingRowCard: View {
     let item: RecordingItem
     let preferClockTime: Bool
 
+    private var previewDisplayText: String {
+        switch item.transcriptionStatus {
+        case .failed:
+            return item.transcriptionError.isEmpty ? "转写失败，点进详情重试或更换引擎" : "转写失败：\(item.transcriptionError)"
+        case .transcribing:
+            return "正在后台转写中..."
+        case .pending:
+            return item.previewSnippet.isEmpty ? "等待转写..." : item.previewSnippet
+        case .completed:
+            return item.previewSnippet.isEmpty ? (item.segments.first?.text ?? "暂无文字内容") : item.previewSnippet
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
@@ -382,16 +522,16 @@ struct RecordingRowCard: View {
                 if item.isStarred {
                     Image(systemName: "star.fill")
                         .font(.caption)
-                        .foregroundStyle(.yellow)
+                        .foregroundStyle(AppTheme.ink)
                 }
                 Text(formatTime(item.duration))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
             }
 
-            Text(item.previewSnippet.isEmpty ? (item.segments.first?.text ?? "等待离线转写...") : item.previewSnippet)
+            Text(previewDisplayText)
                 .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(item.transcriptionStatus == .failed ? AppTheme.danger : Color.secondary)
                 .lineLimit(2)
 
             HStack(spacing: 6) {
@@ -406,8 +546,8 @@ struct RecordingRowCard: View {
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 6)
                         .padding(.vertical, 1)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
+                        .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                        .foregroundStyle(AppTheme.accent)
                 }
                 Text("·")
                 Text(item.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: item.languageCode))
@@ -417,7 +557,7 @@ struct RecordingRowCard: View {
                 }
                 if !item.bookmarks.isEmpty {
                     Label("\(item.bookmarks.count)", systemImage: "bookmark.fill")
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(AppTheme.accent)
                 }
             }
             .font(.caption)

@@ -280,7 +280,16 @@ struct OfflineModelID: Hashable, Identifiable {
 
 enum RecordingCategory {
     static let presets = ["未分类", "工作会议", "课堂学习", "灵感随记", "个人生活"]
+    static let scopeChips = ["全部", "仅标星", "仅标题"]
+    static let categoryChips = ["全部分类", "工作会议", "课堂学习", "灵感随记", "个人生活", "未分类"]
     static let filterChips = ["全部", "仅标星", "工作会议", "课堂学习", "灵感随记", "个人生活", "未分类"]
+}
+
+enum TranscriptionStatus: String, Codable {
+    case pending
+    case transcribing
+    case completed
+    case failed
 }
 
 @Model
@@ -301,6 +310,11 @@ final class RecordingItem {
     var activeQwenModel: String = ""
     var transcriptionDurationSeconds: Double = 0
     var transcriptionEngineName: String = ""
+    var isManualTitle: Bool = false
+    var isDeleted: Bool = false
+    var deletedAt: Date? = nil
+    var transcriptionStatusRaw: String = "completed"
+    var transcriptionError: String = ""
     var waveformSamples: [Float]
 
     @Relationship(deleteRule: .cascade) var segments: [TranscriptSegment]
@@ -328,6 +342,11 @@ final class RecordingItem {
         self.isAudioCleaned = false
         self.transcriptEdited = false
         self.previewSnippet = ""
+        self.isManualTitle = false
+        self.isDeleted = false
+        self.deletedAt = nil
+        self.transcriptionStatusRaw = TranscriptionStatus.pending.rawValue
+        self.transcriptionError = ""
         self.waveformSamples = []
         self.segments = []
         self.bookmarks = []
@@ -335,12 +354,55 @@ final class RecordingItem {
         self.todos = []
     }
 
+    var transcriptionStatus: TranscriptionStatus {
+        get { TranscriptionStatus(rawValue: transcriptionStatusRaw) ?? .completed }
+        set { transcriptionStatusRaw = newValue.rawValue }
+    }
+
+    var hasValidTranscript: Bool {
+        guard transcriptionStatus == .completed, !segments.isEmpty else { return false }
+        if segments.count == 1, segments[0].text.hasPrefix("转写失败：") {
+            return false
+        }
+        return true
+    }
+
+    static func fallbackReadableTitle(for date: Date, category: String, segments: [TranscriptSegment]) -> String {
+        let firstValid = segments
+            .sorted { $0.startTime < $1.startTime }
+            .map { $0.text.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first {
+                !$0.isEmpty
+                    && !$0.hasPrefix("（未识别到语音）")
+                    && !$0.hasPrefix("转写失败：")
+                    && !$0.hasPrefix("（备用引擎）")
+            }
+        if let firstValid {
+            let cleaned = firstValid.replacingOccurrences(of: "\n", with: " ")
+            if cleaned.count <= 16 {
+                return cleaned
+            }
+            return String(cleaned.prefix(15)) + "…"
+        }
+        let hour = Calendar.current.component(.hour, from: date)
+        let period: String
+        switch hour {
+        case 5..<12: period = "上午"
+        case 12..<14: period = "中午"
+        case 14..<18: period = "下午"
+        default: period = "晚上"
+        }
+        let cat = (category.isEmpty || category == "未分类") ? "语音备忘" : category
+        return "\(period) · \(cat)"
+    }
+
     func refreshPreviewSnippet() {
         previewSnippet = segments.min(by: { $0.startTime < $1.startTime })?.text ?? ""
     }
 
-    func matchesSearch(_ query: String) -> Bool {
+    func matchesSearch(_ query: String, titleOnly: Bool = false) -> Bool {
         if title.localizedCaseInsensitiveContains(query) { return true }
+        if titleOnly { return false }
         if previewSnippet.localizedCaseInsensitiveContains(query) { return true }
         return segments.contains { $0.text.localizedCaseInsensitiveContains(query) }
     }
@@ -422,6 +484,86 @@ final class ActionItem {
         self.isCompleted = isCompleted
         self.syncedToReminders = syncedToReminders
     }
+}
+
+struct DailyReviewCategoryCard: Codable, Identifiable, Hashable {
+    var id: String { title }
+    var title: String
+    var items: [String]
+}
+
+@Model
+final class DailyJournalNote {
+    var id: UUID
+    var dayKey: String
+    var content: String
+    var createdAt: Date
+    var updatedAt: Date
+
+    init(dayKey: String, content: String, createdAt: Date = Date()) {
+        self.id = UUID()
+        self.dayKey = dayKey
+        self.content = content
+        self.createdAt = createdAt
+        self.updatedAt = createdAt
+    }
+}
+
+@Model
+final class DailyReviewRecord {
+    var id: UUID
+    var dayKey: String
+    var overviewMarkdown: String
+    var categorySummariesJSON: String
+    var sourceCount: Int
+    var updatedAt: Date
+
+    init(
+        dayKey: String,
+        overviewMarkdown: String,
+        categorySummaries: [DailyReviewCategoryCard],
+        sourceCount: Int
+    ) {
+        self.id = UUID()
+        self.dayKey = dayKey
+        self.overviewMarkdown = overviewMarkdown
+        self.categorySummariesJSON = Self.encodeCards(categorySummaries)
+        self.sourceCount = sourceCount
+        self.updatedAt = Date()
+    }
+
+    var categoryCards: [DailyReviewCategoryCard] {
+        get {
+            guard let data = categorySummariesJSON.data(using: .utf8),
+                  let cards = try? JSONDecoder().decode([DailyReviewCategoryCard].self, from: data) else {
+                return []
+            }
+            return cards
+        }
+        set {
+            categorySummariesJSON = Self.encodeCards(newValue)
+        }
+    }
+
+    private static func encodeCards(_ cards: [DailyReviewCategoryCard]) -> String {
+        guard let data = try? JSONEncoder().encode(cards),
+              let str = String(data: data, encoding: .utf8) else {
+            return "[]"
+        }
+        return str
+    }
+}
+
+private let sharedDayKeyFormatter: DateFormatter = {
+    let f = DateFormatter()
+    f.calendar = Calendar(identifier: .gregorian)
+    f.locale = Locale(identifier: "zh_CN")
+    f.dateFormat = "yyyy-MM-dd"
+    return f
+}()
+
+func dayKeyString(for date: Date) -> String {
+    sharedDayKeyFormatter.string(from: date)
 }
 
 func formatTime(_ seconds: TimeInterval) -> String {

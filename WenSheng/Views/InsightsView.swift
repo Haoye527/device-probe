@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UIKit
 
 struct InsightsView: View {
     private struct InsightMessage: Identifiable, Equatable, Codable {
@@ -18,35 +19,41 @@ struct InsightsView: View {
         }
     }
 
+    @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var aiService: AIService
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
-    @Query(sort: \RecordingItem.createdAt, order: .reverse) private var recordings: [RecordingItem]
+    @Query(sort: \RecordingItem.createdAt, order: .reverse) private var allRecordings: [RecordingItem]
 
     @State private var scope = 0 // 0: 今天, 1: 近 7 天, 2: 仅看标星
     @State private var question = ""
     @State private var messages: [InsightMessage] = []
     @State private var isLoading = false
     @State private var activeTask: Task<Void, Never>?
+    @State private var toastTip: String?
     @FocusState private var isInputFocused: Bool
 
     private static let historyStorageKey = "insights_chat_history_v1"
 
     private let quickPrompts = [
-        "总结今天的核心结论与高频词",
-        "提取本周所有未完成的承诺与待办",
-        "整理最近标星录音中的关键决策"
+        "整理今天的结构化总结报告",
+        "列出本周未完成事项与行动表",
+        "对比最近标星录音的核心决策"
     ]
+
+    private var activeRecordings: [RecordingItem] {
+        allRecordings.filter { !$0.isDeleted }
+    }
 
     private var scopedRecordings: [RecordingItem] {
         let now = Date()
         switch scope {
         case 0:
-            return recordings.filter { Calendar.current.isDateInToday($0.createdAt) }
+            return activeRecordings.filter { Calendar.current.isDateInToday($0.createdAt) }
         case 1:
             let weekAgo = Calendar.current.date(byAdding: .day, value: -7, to: now) ?? now
-            return recordings.filter { $0.createdAt >= weekAgo }
+            return activeRecordings.filter { $0.createdAt >= weekAgo }
         default:
-            return recordings.filter { $0.isStarred }
+            return activeRecordings.filter { $0.isStarred }
         }
     }
 
@@ -54,23 +61,33 @@ struct InsightsView: View {
         NavigationStack {
             VStack(spacing: 10) {
                 PrimaryTabHeader(title: "洞察") {
-                    if !messages.isEmpty {
-                        Button {
-                            activeTask?.cancel()
-                            activeTask = nil
-                            isLoading = false
-                            messages = []
-                            persistMessages()
-                        } label: {
-                            Text("清空")
-                                .font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 14)
-                                .frame(height: 34)
-                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
-                                .foregroundStyle(.primary)
+                    HStack(spacing: 8) {
+                        if let toastTip {
+                            Text(toastTip)
+                                .font(.caption2.weight(.medium))
+                                .foregroundStyle(AppTheme.accent)
+                                .padding(.horizontal, 9)
+                                .padding(.vertical, 4)
+                                .background(AppTheme.accent.opacity(0.10), in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        if !messages.isEmpty {
+                            Button {
+                                activeTask?.cancel()
+                                activeTask = nil
+                                isLoading = false
+                                messages = []
+                                persistMessages()
+                            } label: {
+                                Text("清空")
+                                    .font(.subheadline.weight(.medium))
+                                    .padding(.horizontal, 14)
+                                    .frame(height: 34)
+                                    .background(AppTheme.cardSurface, in: Capsule())
+                                    .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+                                    .foregroundStyle(.primary)
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
 
@@ -87,7 +104,7 @@ struct InsightsView: View {
                         .foregroundStyle(.secondary)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 5)
-                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                        .background(AppTheme.cardSurface, in: Capsule())
                 }
                 .padding(.horizontal, 16)
 
@@ -102,8 +119,8 @@ struct InsightsView: View {
                                     .font(.caption.weight(.medium))
                                     .padding(.horizontal, 12)
                                     .padding(.vertical, 7)
-                                    .background(Color.accentColor.opacity(0.11), in: Capsule())
-                                    .foregroundStyle(Color.accentColor)
+                                    .background(AppTheme.accent.opacity(0.10), in: Capsule())
+                                    .foregroundStyle(AppTheme.accent)
                             }
                             .buttonStyle(.plain)
                             .fixedSize(horizontal: true, vertical: false)
@@ -119,7 +136,7 @@ struct InsightsView: View {
                             ContentUnavailableView(
                                 "向你的语音记忆库提问",
                                 systemImage: "sparkles",
-                                description: Text("当前范围包含 \(scopedRecordings.count) 条录音记录，优先检索 AI 摘要覆盖更多历史记录")
+                                description: Text("当前范围包含 \(scopedRecordings.count) 条记录，支持生成结构化 Markdown 文档、导出与存为手记")
                             )
                             .padding(.top, 32)
                         } else {
@@ -145,7 +162,7 @@ struct InsightsView: View {
 
                 composerBar
             }
-            .background(Color(.systemGroupedBackground))
+            .background(AppTheme.pageBackground)
             .toolbar(.hidden, for: .navigationBar)
             .onAppear {
                 if messages.isEmpty {
@@ -158,7 +175,7 @@ struct InsightsView: View {
     private var composerBar: some View {
         let trimmedEmpty = question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return HStack(alignment: .bottom, spacing: 8) {
-            TextField("问问闻声 AI（支持多轮追问）...", text: $question, axis: .vertical)
+            TextField("问问闻声 AI（支持生成结构化文档）...", text: $question, axis: .vertical)
                 .lineLimit(1...4)
                 .font(.body)
                 .focused($isInputFocused)
@@ -176,7 +193,7 @@ struct InsightsView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                         .frame(width: 34, height: 34)
-                        .background(Color.red, in: Circle())
+                        .background(AppTheme.danger, in: Circle())
                 }
                 .buttonStyle(.plain)
                 .accessibilityLabel("停止生成")
@@ -187,10 +204,10 @@ struct InsightsView: View {
                 } label: {
                     Image(systemName: "arrow.up")
                         .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(trimmedEmpty ? Color.secondary : Color.white)
+                        .foregroundStyle(trimmedEmpty ? Color.secondary : AppTheme.inkForeground)
                         .frame(width: 34, height: 34)
                         .background(
-                            trimmedEmpty ? Color.secondary.opacity(0.18) : Color.accentColor,
+                            trimmedEmpty ? Color.secondary.opacity(0.18) : AppTheme.ink,
                             in: Circle()
                         )
                 }
@@ -201,15 +218,15 @@ struct InsightsView: View {
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 6)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .background(AppTheme.cardSurface, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 24, style: .continuous)
-                .stroke(isInputFocused ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+                .stroke(isInputFocused ? AppTheme.accent.opacity(0.45) : AppTheme.borderSubtle, lineWidth: 1)
         )
         .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
         .padding(.horizontal, 16)
         .padding(.top, 4)
-        .padding(.bottom, queueManager.isBusy ? 68 : 10)
+        .padding(.bottom, queueManager.hasBottomHUD ? 80 : 10)
     }
 
     private struct InsightCitation: Identifiable {
@@ -222,28 +239,87 @@ struct InsightsView: View {
     @ViewBuilder
     private func messageBubble(_ msg: InsightMessage) -> some View {
         let citations = msg.role == .assistant ? extractCitations(from: msg.content) : []
+        let displayMD = cleanedDisplayContent(msg.content, hasExtractedCitations: !citations.isEmpty)
+
         HStack {
             if msg.role == .user { Spacer(minLength: 36) }
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 10) {
                 if msg.role == .assistant && msg.content.isEmpty && isLoading {
-                    ProgressView("正在思考...")
+                    ProgressView("正在整理生成文档...")
                         .controlSize(.small)
                 } else if msg.role == .assistant {
                     if !citations.isEmpty {
                         citationStrip(citations)
                     }
-                    MarkdownBlockView(source: cleanedDisplayContent(msg.content, hasExtractedCitations: !citations.isEmpty))
+                    MarkdownBlockView(source: displayMD)
+
+                    if !isLoading, !displayMD.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Divider()
+                        documentActionBar(markdown: displayMD)
+                    }
                 } else {
                     Text(msg.content)
                         .font(.body)
                 }
             }
-            .padding(12)
+            .padding(13)
             .background(
-                msg.role == .user ? Color.accentColor.opacity(0.16) : Color(.secondarySystemGroupedBackground),
-                in: RoundedRectangle(cornerRadius: 14)
+                msg.role == .user ? AppTheme.ink.opacity(0.08) : AppTheme.cardSurface,
+                in: RoundedRectangle(cornerRadius: 15, style: .continuous)
             )
-            if msg.role == .assistant { Spacer(minLength: 16) }
+            .overlay(
+                RoundedRectangle(cornerRadius: 15, style: .continuous)
+                    .stroke(AppTheme.borderSubtle, lineWidth: msg.role == .assistant ? 0.8 : 0)
+            )
+            if msg.role == .assistant { Spacer(minLength: 10) }
+        }
+    }
+
+    private func documentActionBar(markdown: String) -> some View {
+        HStack(spacing: 12) {
+            Button {
+                UIPasteboard.general.string = markdown
+                showToast("已复制 Markdown")
+            } label: {
+                Label("复制 MD", systemImage: "doc.on.doc")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+
+            Button {
+                UIPasteboard.general.string = stripMarkdownSyntax(markdown)
+                showToast("已复制纯文本")
+            } label: {
+                Label("纯文本", systemImage: "text.alignleft")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+
+            ShareLink(item: markdown, subject: Text("闻声洞察文档")) {
+                Label("导出", systemImage: "square.and.arrow.up")
+                    .font(.caption2.weight(.medium))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+
+            Spacer()
+
+            Button {
+                let note = DailyJournalNote(dayKey: dayKeyString(for: Date()), content: stripMarkdownSyntax(markdown))
+                modelContext.insert(note)
+                try? modelContext.save()
+                showToast("已存为今日手记")
+            } label: {
+                Label("存手记", systemImage: "note.text.badge.plus")
+                    .font(.caption2.weight(.semibold))
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(AppTheme.accent.opacity(0.10), in: Capsule())
+                    .foregroundStyle(AppTheme.accent)
+            }
+            .buttonStyle(.plain)
         }
     }
 
@@ -267,13 +343,36 @@ struct InsightsView: View {
                         }
                         .padding(.horizontal, 9)
                         .padding(.vertical, 5)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
+                        .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                        .foregroundStyle(AppTheme.accent)
                     }
                     .buttonStyle(.plain)
                 }
             }
         }
+    }
+
+    private func showToast(_ text: String) {
+        toastTip = text
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+            if toastTip == text {
+                toastTip = nil
+            }
+        }
+    }
+
+    private func stripMarkdownSyntax(_ md: String) -> String {
+        md.components(separatedBy: .newlines).map { line in
+            var s = line.trimmingCharacters(in: .whitespaces)
+            for prefix in ["### ", "## ", "# ", "> ", "- [ ] ", "- [x] ", "- [X] ", "* [ ] ", "* [x] ", "* [X] "] {
+                if s.hasPrefix(prefix) {
+                    s = String(s.dropFirst(prefix.count))
+                }
+            }
+            s = s.replacingOccurrences(of: "**", with: "")
+            s = s.replacingOccurrences(of: "`", with: "")
+            return s
+        }.joined(separator: "\n")
     }
 
     private func cleanedDisplayContent(_ content: String, hasExtractedCitations: Bool) -> String {
@@ -287,8 +386,8 @@ struct InsightsView: View {
 
     /// 从回答文本的 `【标题 mm:ss】` / `【标题 HH:mm:ss】` 中解析并匹配本机录音与跳转时刻。
     private func extractCitations(from content: String) -> [InsightCitation] {
-        guard !content.isEmpty, !recordings.isEmpty else { return [] }
-        let sortedRecordings = recordings.sorted { $0.title.count > $1.title.count }
+        guard !content.isEmpty, !activeRecordings.isEmpty else { return [] }
+        let sortedRecordings = activeRecordings.sorted { $0.title.count > $1.title.count }
         guard let bracketRegex = try? NSRegularExpression(pattern: "【([^】]+)】") else { return [] }
 
         let nsContent = content as NSString
@@ -331,7 +430,6 @@ struct InsightsView: View {
 
         let rawSeconds = TimeInterval(hasThird ? (first * 3600 + second * 60 + third) : (first * 60 + second))
         if hasThird && rawSeconds > recording.duration + 1 {
-            // 可能是真实时钟时刻（如 13:26:01），换算为相对录制起点的偏移秒数
             let cal = Calendar.current
             let comps = cal.dateComponents([.hour, .minute, .second], from: recording.createdAt)
             let startOfDaySec = TimeInterval((comps.hour ?? 0) * 3600 + (comps.minute ?? 0) * 60 + (comps.second ?? 0))
@@ -344,10 +442,8 @@ struct InsightsView: View {
         return min(max(rawSeconds, 0), max(recording.duration, 0))
     }
 
-    /// 摘要优先上下文构建：
-    /// 先打包所有录音的 AI 摘要与重点标记（可覆盖几十条 2 小时录音），剩余预算再补充无摘要录音的逐字稿节选。
     private func buildBoundedContext(maxCharacters: Int = 32_000) -> String {
-        let validItems = scopedRecordings.filter { !$0.segments.isEmpty || !$0.analyses.isEmpty }
+        let validItems = scopedRecordings.filter { $0.hasValidTranscript || !$0.analyses.isEmpty }
         guard !validItems.isEmpty else { return "" }
 
         let dateFmt = DateFormatter()
@@ -379,7 +475,6 @@ struct InsightsView: View {
             }
         }
 
-        // 用剩余上下文额度补充尚未生成 AI 摘要的原始逐字稿
         for item in itemsNeedingTranscript {
             guard total < maxCharacters - 300 else { break }
             let transcript = item.fullTranscript

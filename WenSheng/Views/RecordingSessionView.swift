@@ -1,8 +1,9 @@
 import SwiftUI
 import SwiftData
 
-/// 独立「录音」标签页：支持待机准备（语种/分类预设 + 开始录音）与录制中实时预览、重点标记与完成保存。
+/// 独立「录音」标签页（首页）：支持左上角呼出左侧抽屉、待机语种/分类预设、实时预览、重点标记与完成保存。
 struct RecordingSessionView: View {
+    var onOpenDrawer: (() -> Void)? = nil
     var onRecordingCompleted: (() -> Void)? = nil
 
     @Environment(\.modelContext) private var modelContext
@@ -22,72 +23,30 @@ struct RecordingSessionView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 12) {
-                PrimaryTabHeader(title: recorder.isRecording ? "录音中" : "录音") {
-                    if recorder.isRecording {
-                        Button {
-                            if recorder.elapsedTime >= 1.5 || !recorder.waveformHistory.isEmpty {
-                                showCancelConfirm = true
-                            } else {
-                                cancelActiveRecording()
-                            }
-                        } label: {
-                            Text("取消")
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.red)
-                                .padding(.horizontal, 14)
-                                .frame(height: 34)
-                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
-                        }
-                        .buttonStyle(.plain)
-                        .disabled(isFinishing)
-                    } else {
-                        Menu {
-                            ForEach(ASREngineType.allCases) { eng in
-                                Button {
-                                    queueManager.engineType = eng
-                                } label: {
-                                    Label(eng.rawValue, systemImage: queueManager.engineType == eng ? "checkmark" : "waveform")
-                                }
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(queueManager.engineType.shortTitle)
-                                Image(systemName: "chevron.up.chevron.down")
-                                    .font(.caption2)
-                            }
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 10)
-                            .frame(height: 30)
-                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
-                            .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
-                        }
-                    }
-                }
+                headerBar
 
-                // Silero-VAD 状态与分类选择胶囊
+                // 状态与分类选择胶囊
                 HStack(spacing: 8) {
-                    HStack(spacing: 8) {
+                    HStack(spacing: 7) {
                         Circle()
                             .fill(
                                 !recorder.isRecording
-                                ? Color.blue
-                                : (recorder.isPaused ? Color.orange : (recorder.isVoiceDetected ? Color.green : Color.secondary))
+                                ? AppTheme.accent
+                                : (recorder.isPaused ? Color.secondary : (recorder.isVoiceDetected ? AppTheme.accent : Color.secondary))
                             )
                             .frame(width: 8, height: 8)
                         Text(
                             !recorder.isRecording
-                            ? "Silero-VAD + 实时预览就绪"
+                            ? "离线 VAD 就绪"
                             : (recorder.isPaused
                                ? "录音已暂停"
-                               : (recorder.isVoiceDetected ? "Silero-VAD：检测到人声" : "Silero-VAD：静音过滤中"))
+                               : (recorder.isVoiceDetected ? "检测到人声" : "静音过滤中"))
                         )
                         .font(.caption.weight(.medium))
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
-                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                    .background(AppTheme.cardSurface, in: Capsule())
 
                     Menu {
                         ForEach(RecordingCategory.presets, id: \.self) { cat in
@@ -100,16 +59,17 @@ struct RecordingSessionView: View {
                     } label: {
                         Label(selectedCategory, systemImage: "folder")
                             .font(.caption.weight(.medium))
-                            .padding(.horizontal, 10)
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 11)
                             .padding(.vertical, 6)
-                            .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                            .background(AppTheme.cardSurface, in: Capsule())
                     }
                 }
 
                 if let interruption = recorder.interruptionError {
                     Text(interruption)
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(AppTheme.danger)
                         .padding(.horizontal)
                 }
 
@@ -125,8 +85,8 @@ struct RecordingSessionView: View {
                             preferClockTime.toggle()
                         } label: {
                             Text(preferClockTime
-                                 ? "已录 \(formatTime(recorder.elapsedTime)) · 点此切为相对时长"
-                                 : "开始于 \(formatClockTime(base: startBase)) · 点此切为真实时刻")
+                                 ? "已录 \(formatTime(recorder.elapsedTime)) · 切为相对时长"
+                                 : "开始于 \(formatClockTime(base: startBase)) · 切为真实时刻")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -139,7 +99,7 @@ struct RecordingSessionView: View {
                         Button {
                             preferClockTime.toggle()
                         } label: {
-                            Text(preferClockTime ? "点击下方红色按钮开始录音 · 点此切为相对时长" : "点击下方红色按钮开始录音 · 点此切为真实时刻")
+                            Text(preferClockTime ? "真实现场时刻 · 点此切为计时" : "点击下方红色按钮开始录音")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -152,13 +112,13 @@ struct RecordingSessionView: View {
                     if recorder.isRecording && !recorder.waveformHistory.isEmpty {
                         ForEach(Array(recorder.waveformHistory.suffix(48).enumerated()), id: \.offset) { _, value in
                             Capsule()
-                                .fill(Color.accentColor.gradient)
+                                .fill(AppTheme.accent)
                                 .frame(width: 4, height: max(5, CGFloat(value) * 52))
                         }
                     } else {
                         ForEach(0..<36, id: \.self) { _ in
                             Capsule()
-                                .fill(Color.secondary.opacity(0.25))
+                                .fill(Color.secondary.opacity(0.24))
                                 .frame(width: 4, height: 6)
                         }
                     }
@@ -166,10 +126,10 @@ struct RecordingSessionView: View {
                 .frame(height: 54)
                 .padding(.horizontal)
 
-                // 实时转写预览卡片（待机时保持紧凑高度，录制中再自适应占满剩余区域）
+                // 实时转写预览卡片
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text(recorder.isRecording ? "端侧实时预览" : "识别语种与实时预览")
+                        Text(recorder.isRecording ? "实时语音预览" : "识别语种与模式")
                             .font(.caption.weight(.semibold))
                             .foregroundStyle(.secondary)
                         Spacer()
@@ -194,7 +154,8 @@ struct RecordingSessionView: View {
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(.caption2)
                             }
-                            .font(.subheadline)
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(AppTheme.accent)
                         }
                     }
 
@@ -235,10 +196,10 @@ struct RecordingSessionView: View {
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                     } else {
                         VStack(alignment: .leading, spacing: 6) {
-                            Text("点击下方红色按钮即可边录边出字，支持途中标记重点、暂停续录，录完自动保存。")
+                            Text("支持息屏持续录音、来电自动暂停恢复、途中打点标记重点，录完由 AI 自动起名归档。")
                                 .font(.subheadline)
                                 .foregroundStyle(.secondary)
-                            Text("当前引擎：\(queueManager.engineType.rawValue)")
+                            Text("当前转写引擎：\(queueManager.engineType.rawValue)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -247,7 +208,7 @@ struct RecordingSessionView: View {
                 }
                 .padding()
                 .frame(maxWidth: .infinity, maxHeight: recorder.isRecording ? .infinity : nil)
-                .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
+                .background(AppTheme.cardSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                 .padding(.horizontal)
                 .onChange(of: selectedLang) { _, newLang in
                     if recorder.isRecording {
@@ -262,11 +223,11 @@ struct RecordingSessionView: View {
 
                 if recorder.isRecording && !recorder.liveBookmarks.isEmpty {
                     Text("已标记 \(recorder.liveBookmarks.count) 处重点时间点")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
+                        .font(.caption.weight(.medium))
+                        .foregroundStyle(AppTheme.accent)
                 }
 
-                // 底部操作按钮区（紧贴 TabBar 上方，避让后台转写条）
+                // 底部操作按钮区
                 Group {
                     if recorder.isRecording {
                         HStack(spacing: 28) {
@@ -277,8 +238,8 @@ struct RecordingSessionView: View {
                                     Image(systemName: "bookmark.fill")
                                         .font(.title2)
                                         .frame(width: 54, height: 54)
-                                        .background(Color.orange.opacity(0.15), in: Circle())
-                                        .foregroundStyle(.orange)
+                                        .background(AppTheme.ink.opacity(0.08), in: Circle())
+                                        .foregroundStyle(AppTheme.ink)
                                     Text("标记重点")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -293,7 +254,7 @@ struct RecordingSessionView: View {
                                     Image(systemName: "stop.fill")
                                         .font(.title)
                                         .frame(width: 70, height: 70)
-                                        .background(.red.gradient, in: Circle())
+                                        .background(AppTheme.danger, in: Circle())
                                         .foregroundStyle(.white)
                                     Text(isFinishing
                                          ? "收尾中..."
@@ -315,8 +276,8 @@ struct RecordingSessionView: View {
                                     Image(systemName: recorder.isPaused ? "play.fill" : "pause.fill")
                                         .font(.title2)
                                         .frame(width: 54, height: 54)
-                                        .background(Color.blue.opacity(0.15), in: Circle())
-                                        .foregroundStyle(.blue)
+                                        .background(AppTheme.accent.opacity(0.14), in: Circle())
+                                        .foregroundStyle(AppTheme.accent)
                                     Text(recorder.isPaused ? "继续" : "暂停")
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -332,9 +293,9 @@ struct RecordingSessionView: View {
                                 Image(systemName: "mic.fill")
                                     .font(.title)
                                     .frame(width: 72, height: 72)
-                                    .background(.red.gradient, in: Circle())
+                                    .background(AppTheme.danger, in: Circle())
                                     .foregroundStyle(.white)
-                                    .shadow(color: .red.opacity(0.32), radius: 10, y: 4)
+                                    .shadow(color: AppTheme.danger.opacity(0.30), radius: 10, y: 4)
                                 Text("开始录音")
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.secondary)
@@ -343,9 +304,9 @@ struct RecordingSessionView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.bottom, queueManager.isBusy ? 68 : 12)
+                .padding(.bottom, queueManager.hasBottomHUD ? 80 : 14)
             }
-            .background(Color(.systemGroupedBackground))
+            .background(AppTheme.pageBackground)
             .toolbar(.hidden, for: .navigationBar)
             .confirmationDialog("放弃本次录音？", isPresented: $showCancelConfirm, titleVisibility: .visible) {
                 Button("放弃并删除", role: .destructive) {
@@ -364,6 +325,76 @@ struct RecordingSessionView: View {
                 Text(errorMessage ?? "")
             }
         }
+    }
+
+    private var headerBar: some View {
+        HStack(alignment: .center, spacing: 10) {
+            if !recorder.isRecording, let onOpenDrawer {
+                Button(action: onOpenDrawer) {
+                    Image(systemName: "line.3.horizontal")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .frame(width: 36, height: 36)
+                        .background(AppTheme.cardSurface, in: Circle())
+                        .overlay(Circle().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("打开左侧菜单")
+            }
+
+            Text(recorder.isRecording ? "录音中" : "录音")
+                .font(.system(size: 30, weight: .bold))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+
+            Spacer(minLength: 8)
+
+            if recorder.isRecording {
+                Button {
+                    if recorder.elapsedTime >= 1.5 || !recorder.waveformHistory.isEmpty {
+                        showCancelConfirm = true
+                    } else {
+                        cancelActiveRecording()
+                    }
+                } label: {
+                    Text("取消")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(AppTheme.danger)
+                        .padding(.horizontal, 14)
+                        .frame(height: 34)
+                        .background(AppTheme.cardSurface, in: Capsule())
+                        .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+                }
+                .buttonStyle(.plain)
+                .disabled(isFinishing)
+            } else {
+                Menu {
+                    ForEach(ASREngineType.allCases) { eng in
+                        Button {
+                            queueManager.engineType = eng
+                        } label: {
+                            Label(eng.rawValue, systemImage: queueManager.engineType == eng ? "checkmark" : "waveform")
+                        }
+                    }
+                } label: {
+                    HStack(spacing: 4) {
+                        Text(queueManager.engineType.shortTitle)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.caption2)
+                    }
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .frame(height: 32)
+                    .background(AppTheme.cardSurface, in: Capsule())
+                    .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+                }
+            }
+        }
+        .frame(minHeight: 40)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
     }
 
     private func beginRecording() {
@@ -399,10 +430,10 @@ struct RecordingSessionView: View {
         return HStack(alignment: .top, spacing: 8) {
             Text(timeLabel)
                 .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(isPartial ? Color.secondary : Color.blue)
+                .foregroundStyle(isPartial ? Color.secondary : AppTheme.accent)
                 .padding(.horizontal, 6)
                 .padding(.vertical, 2)
-                .background((isPartial ? Color.secondary : Color.blue).opacity(0.12), in: Capsule())
+                .background((isPartial ? Color.secondary : AppTheme.accent).opacity(0.12), in: Capsule())
                 .padding(.top, 2)
 
             Text(text)
@@ -440,6 +471,7 @@ struct RecordingSessionView: View {
                     TranscriptSegment(startTime: $0.startTime, endTime: $0.endTime, text: $0.text)
                 }
                 item.transcriptionEngineName = "TinyASR 实时"
+                item.transcriptionStatus = .completed
                 item.refreshPreviewSnippet()
                 modelContext.insert(item)
                 try? modelContext.save()

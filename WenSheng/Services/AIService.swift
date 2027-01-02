@@ -226,7 +226,13 @@ final class AIService: ObservableObject {
         context: String,
         onDelta: @MainActor @escaping (String) -> Void
     ) async throws -> String {
-        let system = "你是用户的个人记忆库助手「闻声 AI」。请基于提供的历史录音记录回答问题；若上下文中有具体时间点（如 [01:25] 或 16:22），仅在结论末尾附上 1 次对应的【录音标题 mm:ss】引用，避免每行重复标注 00:00。"
+        let system = """
+        你是用户的个人记忆库助手「闻声 AI」，输出面向阅读与归档的高质量 Markdown 文档。
+        请遵循以下排版规范：
+        1. 开头用引用块给出 1-2 句高浓度核心结论（`> 核心结论：...`）；
+        2. 正文用 `##` 分小节，善用要点列表（`-`）、有序步骤（`1.`）、任务清单（`- [ ]`）或 Markdown 表格（`| 维度 | 要点 |`）呈现结构化信息，避免大段无分段文字；
+        3. 若引用录音中的关键事实或时间点，仅在相关小节或结论末尾附上 1 次 `【录音标题 mm:ss】` 引用，严禁每行重复标注 `00:00`。
+        """
         var historyText = ""
         if !history.isEmpty {
             let recent = history.suffix(6).map { "\($0.role == "user" ? "用户" : "助手")：\($0.content)" }.joined(separator: "\n")
@@ -234,6 +240,69 @@ final class AIService: ObservableObject {
         }
         let userPrompt = "【历史记录】\n\(context)\(historyText)\n\n【当前问题】\n\(question)"
         return try await streamPrompt(system: system, user: userPrompt, onDelta: onDelta)
+    }
+
+    func generateDailyReview(
+        dayLabel: String,
+        recordingsText: String,
+        notesText: String
+    ) async throws -> (overview: String, categories: [DailyReviewCategoryCard]) {
+        let system = """
+        你是用户的个人记忆回顾编辑。请基于用户提供的「当日语音记录」与「当日手记」，提炼当天回顾，必须严格输出一个合法 JSON 对象（不要使用 ```json 代码块包裹，也不要附加任何前后解释）：
+        {
+          "overview": "用 2-4 句自然流畅的第一人称/客观回顾串起今天做了什么、关键进展与感受，简洁有温度。",
+          "categories": [
+            {
+              "title": "工作信息总结",
+              "items": ["精炼的一句话要点1", "精炼的一句话要点2"]
+            }
+          ]
+        }
+        规则：
+        - categories 按实际内容分类（如「工作信息总结」「学习笔记总结」「生活与灵感」「待办与提醒」），只保留有内容的分类（1-4 组，每组 1-5 条）；
+        - 每条 item 不超过 35 个字，直奔重点，不加序号前缀。
+        """
+        var sections: [String] = ["日期：\(dayLabel)"]
+        if !recordingsText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("【当日录音摘要与原话】\n\(recordingsText)")
+        }
+        if !notesText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            sections.append("【当日手记】\n\(notesText)")
+        }
+        let raw = try await sendPrompt(system: system, user: sections.joined(separator: "\n\n"))
+        return Self.parseDailyReviewJSON(raw)
+    }
+
+    private static func parseDailyReviewJSON(_ raw: String) -> (overview: String, categories: [DailyReviewCategoryCard]) {
+        var cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.hasPrefix("```") {
+            let lines = cleaned.components(separatedBy: .newlines)
+            let filtered = lines.filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("```") }
+            cleaned = filtered.joined(separator: "\n")
+        }
+        if let start = cleaned.firstIndex(of: "{"), let end = cleaned.lastIndex(of: "}") {
+            let jsonSlice = String(cleaned[start...end])
+            if let data = jsonSlice.data(using: .utf8),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                let overview = (obj["overview"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                var cards: [DailyReviewCategoryCard] = []
+                if let rawCats = obj["categories"] as? [[String: Any]] {
+                    for cat in rawCats {
+                        let title = (cat["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        let items = (cat["items"] as? [String])?
+                            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                            .filter { !$0.isEmpty } ?? []
+                        if !title.isEmpty && !items.isEmpty {
+                            cards.append(DailyReviewCategoryCard(title: title, items: items))
+                        }
+                    }
+                }
+                if !overview.isEmpty || !cards.isEmpty {
+                    return (overview.isEmpty ? "当日记录已整理完成。" : overview, cards)
+                }
+            }
+        }
+        return (cleaned, [])
     }
 
     func testProfile(_ profile: AIProfile) async throws {

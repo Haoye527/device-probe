@@ -18,7 +18,9 @@ struct WenShengApp: App {
             TranscriptSegment.self,
             ActionItem.self,
             AIAnalysisRecord.self,
-            BookmarkMarker.self
+            BookmarkMarker.self,
+            DailyJournalNote.self,
+            DailyReviewRecord.self
         ])
         let persistentConfig = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
         do {

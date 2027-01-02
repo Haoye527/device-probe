@@ -1,5 +1,6 @@
 import SwiftUI
 import SwiftData
+import UniformTypeIdentifiers
 
 struct MainTabView: View {
     @Environment(\.modelContext) private var modelContext
@@ -7,44 +8,184 @@ struct MainTabView: View {
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
     @EnvironmentObject private var modelManager: ModelDownloadManager
     @EnvironmentObject private var aiService: AIService
+    @Query(sort: \RecordingItem.createdAt, order: .reverse) private var allRecordings: [RecordingItem]
+
     @State private var selectedTab = 0
+    @State private var showDrawer = false
+    @State private var showDrawerImporter = false
+    @State private var showTrashSheet = false
     @State private var externalImportError: String?
 
+    private var activeRecordings: [RecordingItem] {
+        allRecordings.filter { !$0.isDeleted }
+    }
+
+    private var deletedCount: Int {
+        allRecordings.filter { $0.isDeleted }.count
+    }
+
     var body: some View {
-        ZStack(alignment: .bottom) {
-            TabView(selection: $selectedTab) {
-                RecordingsListView()
-                    .tabItem { Label("记录", systemImage: "list.bullet.rectangle") }
+        ZStack(alignment: .leading) {
+            ZStack(alignment: .bottom) {
+                TabView(selection: $selectedTab) {
+                    RecordingSessionView(
+                        onOpenDrawer: {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showDrawer = true
+                            }
+                        },
+                        onRecordingCompleted: {
+                            selectedTab = 1
+                        }
+                    )
+                    .tabItem { Label("录音", systemImage: "mic.fill") }
                     .tag(0)
 
-                RecordingSessionView(onRecordingCompleted: {
-                    selectedTab = 0
-                })
-                .tabItem { Label("录音", systemImage: "mic.fill") }
-                .tag(1)
+                    RecordingsListView()
+                        .tabItem { Label("时间线", systemImage: "calendar.day.timeline.left") }
+                        .tag(1)
 
-                InsightsView()
-                    .tabItem { Label("洞察", systemImage: "sparkles") }
-                    .tag(2)
+                    ReviewView()
+                        .tabItem { Label("回顾", systemImage: "text.book.closed") }
+                        .tag(2)
 
-                SettingsView()
-                    .tabItem { Label("设置", systemImage: "gearshape") }
-                    .tag(3)
+                    InsightsView()
+                        .tabItem { Label("洞察", systemImage: "sparkles") }
+                        .tag(3)
+
+                    SettingsView()
+                        .tabItem { Label("设置", systemImage: "gearshape") }
+                        .tag(4)
+                }
+                .tint(AppTheme.ink)
+                .gesture(
+                    DragGesture(minimumDistance: 24, coordinateSpace: .local)
+                        .onEnded { value in
+                            guard selectedTab == 0,
+                                  !recorder.isRecording,
+                                  !showDrawer,
+                                  value.startLocation.x < 48,
+                                  value.translation.width > 56,
+                                  abs(value.translation.height) < 60 else { return }
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showDrawer = true
+                            }
+                        }
+                )
+
+                // 统一底部 HUD 槽位：在 TabBar 之上展示后台转写进度条与失败直达提示，避免被悬浮栏遮挡
+                if queueManager.hasBottomHUD {
+                    VStack(spacing: 8) {
+                        if let banner = queueManager.latestFailureBanner {
+                            TranscriptionFailureBannerView(
+                                banner: banner,
+                                onRetry: {
+                                    if let item = allRecordings.first(where: { $0.id == banner.recordingID }) {
+                                        queueManager.enqueue(item: item, modelManager: modelManager)
+                                    } else {
+                                        queueManager.dismissFailureBanner()
+                                    }
+                                },
+                                onOpenSettings: {
+                                    queueManager.dismissFailureBanner()
+                                    selectedTab = 4
+                                },
+                                onDismiss: {
+                                    queueManager.dismissFailureBanner()
+                                }
+                            )
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+
+                        if queueManager.isBusy {
+                            MiniTranscriptionBar()
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 62)
+                }
             }
 
-            // v2.0 Non-blocking mini transcription bar above TabBar
-            if queueManager.isBusy {
-                MiniTranscriptionBar()
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 56)
-                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            // 覆盖式左侧抽屉（不右推主界面，绝不裁切右侧内容）
+            if showDrawer {
+                Color.black.opacity(0.32)
+                    .ignoresSafeArea()
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                            showDrawer = false
+                        }
+                    }
+                    .transition(.opacity)
+                    .zIndex(1)
+
+                GeometryReader { geo in
+                    let drawerWidth = min(geo.size.width * 0.78, 326)
+                    SideDrawerView(
+                        activeRecordings: activeRecordings,
+                        deletedCount: deletedCount,
+                        onClose: {
+                            withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                                showDrawer = false
+                            }
+                        },
+                        onImportAudio: {
+                            showDrawerImporter = true
+                        },
+                        onOpenTrash: {
+                            showTrashSheet = true
+                        }
+                    )
+                    .frame(width: drawerWidth)
+                    .shadow(color: .black.opacity(0.18), radius: 14, x: 4)
+                    .gesture(
+                        DragGesture(minimumDistance: 20)
+                            .onEnded { value in
+                                if value.translation.width < -48 {
+                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                                        showDrawer = false
+                                    }
+                                }
+                            }
+                    )
+                }
+                .transition(.move(edge: .leading))
+                .zIndex(2)
             }
         }
         .onAppear {
             queueManager.aiService = aiService
         }
+        .fileImporter(
+            isPresented: $showDrawerImporter,
+            allowedContentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .aiff, .movie],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                selectedTab = 1
+                Task {
+                    do {
+                        try await queueManager.importAudioURL(
+                            url,
+                            recorder: recorder,
+                            modelManager: modelManager,
+                            modelContext: modelContext
+                        )
+                    } catch {
+                        externalImportError = error.localizedDescription
+                    }
+                }
+            case .failure(let error):
+                externalImportError = error.localizedDescription
+            }
+        }
+        .sheet(isPresented: $showTrashSheet) {
+            TrashView()
+        }
         .onOpenURL { url in
-            selectedTab = 0
+            selectedTab = 1
             Task {
                 do {
                     try await queueManager.importAudioURL(
@@ -58,7 +199,7 @@ struct MainTabView: View {
                 }
             }
         }
-        .alert("分享导入失败", isPresented: Binding(
+        .alert("导入失败", isPresented: Binding(
             get: { externalImportError != nil },
             set: { if !$0 { externalImportError = nil } }
         )) {
@@ -77,7 +218,7 @@ struct MiniTranscriptionBar: View {
         HStack(spacing: 10) {
             Image(systemName: queueManager.missingModel != nil ? "arrow.down.circle.fill" : "waveform.circle.fill")
                 .font(.title2)
-                .foregroundStyle(queueManager.missingModel != nil ? .orange : .blue)
+                .foregroundStyle(queueManager.missingModel != nil ? AppTheme.danger : AppTheme.accent)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
@@ -98,7 +239,7 @@ struct MiniTranscriptionBar: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ProgressView(value: queueManager.progress)
-                        .tint(.blue)
+                        .tint(AppTheme.accent)
                 }
             }
 
@@ -109,6 +250,7 @@ struct MiniTranscriptionBar: View {
                     queueManager.downloadMissingAndResume(modelManager: modelManager)
                 }
                 .buttonStyle(.borderedProminent)
+                .tint(AppTheme.ink)
                 .controlSize(.small)
 
                 Button {
@@ -127,7 +269,71 @@ struct MiniTranscriptionBar: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .shadow(color: .black.opacity(0.12), radius: 8, y: 4)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(AppTheme.borderSubtle, lineWidth: 0.8)
+        )
+        .shadow(color: .black.opacity(0.10), radius: 8, y: 4)
+    }
+}
+
+struct TranscriptionFailureBannerView: View {
+    let banner: TranscriptionFailureBanner
+    let onRetry: () -> Void
+    let onOpenSettings: () -> Void
+    let onDismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.body)
+                .foregroundStyle(AppTheme.danger)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("转写失败：\(banner.title)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                Text(banner.message)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2)
+            }
+
+            Spacer(minLength: 4)
+
+            Button("重试", action: onRetry)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(AppTheme.ink, in: Capsule())
+                .foregroundStyle(AppTheme.inkForeground)
+                .buttonStyle(.plain)
+
+            Button("去设置", action: onOpenSettings)
+                .font(.caption2.weight(.semibold))
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(AppTheme.accent.opacity(0.14), in: Capsule())
+                .foregroundStyle(AppTheme.accent)
+                .buttonStyle(.plain)
+
+            Button(action: onDismiss) {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(4)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .stroke(AppTheme.danger.opacity(0.35), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.10), radius: 8, y: 4)
     }
 }
 
@@ -172,92 +378,5 @@ struct PrimaryTabHeader<Trailing: View>: View {
 extension PrimaryTabHeader where Trailing == EmptyView {
     init(title: String) {
         self.init(title: title) { EmptyView() }
-    }
-}
-
-/// 轻量级 Markdown 块渲染视图：支持标题（# / ## / ###）、引用块（>）、列表项与行内加粗/代码。
-struct MarkdownBlockView: View {
-    let source: String
-
-    private enum Block {
-        case heading(level: Int, text: String)
-        case quote(String)
-        case bullet(String)
-        case paragraph(String)
-    }
-
-    private var blocks: [Block] {
-        var result: [Block] = []
-        var paragraphLines: [String] = []
-
-        func flushParagraph() {
-            guard !paragraphLines.isEmpty else { return }
-            result.append(.paragraph(paragraphLines.joined(separator: "\n")))
-            paragraphLines.removeAll(keepingCapacity: true)
-        }
-
-        for rawLine in source.components(separatedBy: .newlines) {
-            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
-            if trimmed.isEmpty {
-                flushParagraph()
-                continue
-            }
-            if trimmed.hasPrefix("### ") {
-                flushParagraph()
-                result.append(.heading(level: 3, text: String(trimmed.dropFirst(4))))
-            } else if trimmed.hasPrefix("## ") {
-                flushParagraph()
-                result.append(.heading(level: 2, text: String(trimmed.dropFirst(3))))
-            } else if trimmed.hasPrefix("# ") {
-                flushParagraph()
-                result.append(.heading(level: 1, text: String(trimmed.dropFirst(2))))
-            } else if trimmed.hasPrefix(">") {
-                flushParagraph()
-                let quoteBody = trimmed.dropFirst().trimmingCharacters(in: .whitespaces)
-                result.append(.quote(quoteBody))
-            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
-                flushParagraph()
-                result.append(.bullet(String(trimmed.dropFirst(2))))
-            } else {
-                paragraphLines.append(rawLine)
-            }
-        }
-        flushParagraph()
-        return result
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
-                case .heading(let level, let text):
-                    Text.markdown(text)
-                        .font(level == 1 ? .title3.bold() : (level == 2 ? .headline : .subheadline.weight(.semibold)))
-                        .padding(.top, level == 1 ? 2 : 4)
-                case .quote(let text):
-                    HStack(alignment: .top, spacing: 8) {
-                        RoundedRectangle(cornerRadius: 1.5)
-                            .fill(Color.accentColor.opacity(0.65))
-                            .frame(width: 3)
-                        Text.markdown(text)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.vertical, 2)
-                case .bullet(let text):
-                    HStack(alignment: .top, spacing: 6) {
-                        Text("•")
-                            .font(.body.weight(.semibold))
-                            .foregroundStyle(Color.accentColor)
-                        Text.markdown(text)
-                            .font(.body)
-                    }
-                case .paragraph(let text):
-                    Text.markdown(text)
-                        .font(.body)
-                }
-            }
-        }
-        .textSelection(.enabled)
     }
 }

@@ -76,13 +76,7 @@ struct RecordingStatsCard: View {
     }
 
     private func heatColor(for level: Int) -> Color {
-        switch level {
-        case 1: return Color(red: 0.61, green: 0.91, blue: 0.66)
-        case 2: return Color(red: 0.25, green: 0.77, blue: 0.39)
-        case 3: return Color(red: 0.19, green: 0.63, blue: 0.31)
-        case 4: return Color(red: 0.13, green: 0.43, blue: 0.22)
-        default: return Color.secondary.opacity(0.14)
-        }
+        AppTheme.heatColor(level: level)
     }
 
     // MARK: - Body
@@ -101,7 +95,7 @@ struct RecordingStatsCard: View {
                     HStack(spacing: 6) {
                         Image(systemName: "chart.bar.xaxis")
                             .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(Color(red: 0.19, green: 0.63, blue: 0.31))
+                            .foregroundStyle(AppTheme.accent)
                         Text("录制统计")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.primary)
@@ -123,8 +117,8 @@ struct RecordingStatsCard: View {
                         .font(.caption2.weight(.medium))
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
-                        .background(Color(red: 0.25, green: 0.77, blue: 0.39).opacity(0.16), in: Capsule())
-                        .foregroundStyle(Color(red: 0.13, green: 0.43, blue: 0.22))
+                        .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                        .foregroundStyle(AppTheme.accent)
                 }
             }
 
@@ -162,7 +156,7 @@ struct RecordingStatsCard: View {
             HStack(spacing: 6) {
                 Image(systemName: "bolt.horizontal.circle.fill")
                     .font(.caption)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(AppTheme.accent)
                 Text("转写耗时：\(timedItems.count) 条共耗时 \(formatTime(costSum))")
                     .font(.system(size: 11, weight: .medium).monospacedDigit())
                     .foregroundStyle(.primary)
@@ -172,8 +166,8 @@ struct RecordingStatsCard: View {
                         .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
+                        .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                        .foregroundStyle(AppTheme.accent)
                 }
             }
             .padding(.horizontal, 10)
@@ -384,11 +378,11 @@ struct RecordingStatsCard: View {
                                     .frame(height: 14)
                                     .overlay(
                                         RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                            .stroke(Color.accentColor, lineWidth: isCurrent ? 1.4 : 0)
+                                            .stroke(AppTheme.accent, lineWidth: isCurrent ? 1.4 : 0)
                                     )
                                 Text("\(m)")
                                     .font(.system(size: 9, weight: isCurrent ? .bold : .regular).monospacedDigit())
-                                    .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                                    .foregroundStyle(isCurrent ? AppTheme.accent : Color.secondary)
                             }
                             .frame(maxWidth: .infinity)
                         }

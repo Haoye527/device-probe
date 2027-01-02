@@ -3,6 +3,13 @@ import Combine
 import SwiftData
 import UIKit
 
+struct TranscriptionFailureBanner: Identifiable, Equatable {
+    let id = UUID()
+    let recordingID: UUID
+    let title: String
+    let message: String
+}
+
 @MainActor
 final class TranscriptionQueueManager: ObservableObject {
     @Published var activeTitle: String?
@@ -10,6 +17,7 @@ final class TranscriptionQueueManager: ObservableObject {
     @Published var missingModel: OfflineModelID?
     @Published var pendingItem: RecordingItem?
     @Published var queuedCount: Int = 0
+    @Published var latestFailureBanner: TranscriptionFailureBanner?
 
     @Published var engineType: ASREngineType {
         didSet { UserDefaults.standard.set(engineType.rawValue, forKey: "asr_engine_type") }
@@ -39,11 +47,13 @@ final class TranscriptionQueueManager: ObservableObject {
     weak var aiService: AIService?
 
     private var waitingQueue: [RecordingItem] = []
+    private var engineOverrides: [UUID: ASREngineType] = [:]
     private var isRunningTask = false
     private var currentBgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var scopedBgTasks: [UUID: UIBackgroundTaskIdentifier] = [:]
 
     var isBusy: Bool { activeTitle != nil || pendingItem != nil }
+    var hasBottomHUD: Bool { isBusy || latestFailureBanner != nil }
 
     init() {
         let savedEngine = UserDefaults.standard.string(forKey: "asr_engine_type") ?? ASREngineType.tinyASR.rawValue
@@ -71,7 +81,8 @@ final class TranscriptionQueueManager: ObservableObject {
 
     /// TinyASR 引擎（且非断点恢复任务）才需要校验本地模型。
     private func missingModels(for item: RecordingItem, modelManager: ModelDownloadManager) -> [OfflineModelID] {
-        guard item.activeQwenTaskID.isEmpty, engineType == .tinyASR else { return [] }
+        let effectiveEngine = engineOverrides[item.id] ?? engineType
+        guard item.activeQwenTaskID.isEmpty, effectiveEngine == .tinyASR else { return [] }
         var missing: [OfflineModelID] = []
         if item.languageCode == "auto" {
             let downloadedCount = OfflineModelID.languagePacks.filter { modelManager.isDownloaded($0) }.count
@@ -88,7 +99,15 @@ final class TranscriptionQueueManager: ObservableObject {
         return missing
     }
 
-    func enqueue(item: RecordingItem, modelManager: ModelDownloadManager) {
+    func enqueue(item: RecordingItem, modelManager: ModelDownloadManager, overrideEngine: ASREngineType? = nil) {
+        if let overrideEngine {
+            engineOverrides[item.id] = overrideEngine
+        }
+        if latestFailureBanner?.recordingID == item.id {
+            latestFailureBanner = nil
+        }
+        item.transcriptionStatus = .pending
+        item.transcriptionError = ""
         if pendingItem?.id == item.id || waitingQueue.contains(where: { $0.id == item.id }) {
             return
         }
@@ -97,11 +116,18 @@ final class TranscriptionQueueManager: ObservableObject {
         processNextIfNeeded(modelManager: modelManager)
     }
 
-    /// 录音过程中已由 TinyASR 实时转写完成时调用：跳过重头离线识别，只做可选的 AI 同音纠错与 .caf -> .m4a 无感压缩。
+    func dismissFailureBanner() {
+        latestFailureBanner = nil
+    }
+
+    /// 录音过程中已由 TinyASR 实时转写完成时调用：跳过重头离线识别，只做可选的 AI 同音纠错、智能命名与 .caf -> .m4a 无感压缩。
     func finalizeLiveTranscript(item: RecordingItem) {
+        item.transcriptionStatus = .completed
+        item.transcriptionError = ""
         let shouldAICorrect = autoAICorrect && aiService != nil && !item.segments.isEmpty
+        let shouldSuggestTitle = !item.isManualTitle && !item.segments.isEmpty
         let needsCompression = item.audioFileURL?.pathExtension.lowercased() == "caf"
-        guard shouldAICorrect || needsCompression else { return }
+        guard shouldAICorrect || shouldSuggestTitle || needsCompression else { return }
 
         let ai = aiService
         let audioURL = item.audioFileURL
@@ -115,11 +141,40 @@ final class TranscriptionQueueManager: ObservableObject {
                 item.refreshPreviewSnippet()
                 try? item.modelContext?.save()
             }
+            if shouldSuggestTitle {
+                await applySmartTitleIfNeeded(for: item, ai: ai)
+            }
             if needsCompression, let url = audioURL,
                let m4aURL = await AudioRecorderService.compressCAFToM4A(at: url) {
                 item.audioFileName = m4aURL.lastPathComponent
                 try? item.modelContext?.save()
             }
+        }
+    }
+
+    private func applySmartTitleIfNeeded(for item: RecordingItem, ai: AIService?) async {
+        guard !item.isManualTitle, !item.segments.isEmpty else { return }
+        let snippet = item.segments
+            .sorted { $0.startTime < $1.startTime }
+            .prefix(60)
+            .map { "[\(formatTime($0.startTime))] \($0.text)" }
+            .joined(separator: "\n")
+        if let ai, ai.hasAPIKeyForSelectedProfile, !snippet.isEmpty,
+           let suggested = try? await ai.suggestTitle(for: snippet) {
+            let clean = suggested.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty && !item.isManualTitle {
+                item.title = clean
+                try? item.modelContext?.save()
+                return
+            }
+        }
+        if !item.isManualTitle {
+            item.title = RecordingItem.fallbackReadableTitle(
+                for: item.createdAt,
+                category: item.category,
+                segments: item.segments
+            )
+            try? item.modelContext?.save()
         }
     }
 
@@ -212,6 +267,9 @@ final class TranscriptionQueueManager: ObservableObject {
         pendingItem = item
         activeTitle = item.title
         progress = 0.15
+        item.transcriptionStatus = .transcribing
+        item.transcriptionError = ""
+        let targetEngine = engineOverrides.removeValue(forKey: item.id) ?? engineType
 
         beginBackgroundKeepAlive()
 
@@ -221,15 +279,22 @@ final class TranscriptionQueueManager: ObservableObject {
             }
 
             guard let url = item.audioFileURL else {
-                item.segments = [TranscriptSegment(startTime: 0, endTime: item.duration, text: "转写失败：找不到音频文件")]
-                item.refreshPreviewSnippet()
+                let errMsg = "找不到本地音频文件"
+                item.transcriptionStatus = .failed
+                item.transcriptionError = errMsg
+                latestFailureBanner = TranscriptionFailureBanner(
+                    recordingID: item.id,
+                    title: item.title,
+                    message: errMsg
+                )
+                try? item.modelContext?.save()
                 finishCurrentItem(item, modelManager: modelManager)
                 return
             }
             self.progress = 0.35
 
             let startWallTime = Date()
-            var usedEngineName = engineType.shortTitle
+            var usedEngineName = targetEngine.shortTitle
 
             do {
                 let result: (segments: [TranscriptSegment], detectedLanguage: String?)
@@ -246,7 +311,7 @@ final class TranscriptionQueueManager: ObservableObject {
                     item.activeQwenBaseURL = ""
                     item.activeQwenModel = ""
                 } else {
-                    switch engineType {
+                    switch targetEngine {
                     case .tinyASR:
                         usedEngineName = "TinyASR 离线"
                         result = try await TinyASRBridge.shared.transcribe(
@@ -304,6 +369,8 @@ final class TranscriptionQueueManager: ObservableObject {
 
                 self.progress = 0.78
                 item.segments = result.segments
+                item.transcriptionStatus = .completed
+                item.transcriptionError = ""
                 if let detected = result.detectedLanguage {
                     item.languageCode = detected
                 }
@@ -320,7 +387,10 @@ final class TranscriptionQueueManager: ObservableObject {
                 }
                 item.transcriptionDurationSeconds = max(Date().timeIntervalSince(startWallTime), 0.1)
                 item.transcriptionEngineName = usedEngineName
-                self.progress = 0.95
+                self.progress = 0.90
+
+                await applySmartTitleIfNeeded(for: item, ai: aiService)
+                self.progress = 0.98
             } catch {
                 // 非网络超时类的任务级终态失败才清除断点 taskID
                 let nsErr = error as NSError
@@ -329,8 +399,13 @@ final class TranscriptionQueueManager: ObservableObject {
                     item.activeQwenBaseURL = ""
                     item.activeQwenModel = ""
                 }
-                item.segments = [TranscriptSegment(startTime: 0, endTime: item.duration, text: "转写失败：\(error.localizedDescription)")]
-                item.refreshPreviewSnippet()
+                item.transcriptionStatus = .failed
+                item.transcriptionError = error.localizedDescription
+                latestFailureBanner = TranscriptionFailureBanner(
+                    recordingID: item.id,
+                    title: item.title,
+                    message: error.localizedDescription
+                )
             }
             try? item.modelContext?.save()
             finishCurrentItem(item, modelManager: modelManager)

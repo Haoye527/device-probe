@@ -14,6 +14,7 @@ struct RecordingDetailView: View {
 
     @Bindable var recording: RecordingItem
     var initialSeekTime: TimeInterval? = nil
+    @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var aiService: AIService
     @EnvironmentObject private var modelManager: ModelDownloadManager
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
@@ -28,6 +29,7 @@ struct RecordingDetailView: View {
     @State private var editingSegmentID: UUID?
     @State private var inlineEditText = ""
     @FocusState private var focusedSegmentID: UUID?
+    @State private var copiedTranscriptTip = false
 
     @State private var showRenameAlert = false
     @State private var renameBuffer = ""
@@ -67,6 +69,7 @@ struct RecordingDetailView: View {
                     let clean = renameBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
                     if !clean.isEmpty {
                         recording.title = clean
+                        recording.isManualTitle = true
                         try? recording.modelContext?.save()
                         rebuildExportCache()
                     }
@@ -95,6 +98,7 @@ struct RecordingDetailView: View {
             .background(Color(.systemGroupedBackground))
             .navigationTitle(recording.title)
             .navigationBarTitleDisplayMode(.inline)
+            .navigationBarBackButtonHidden(true)
             .toolbar(.hidden, for: .tabBar)
             .toolbar { detailToolbar }
             .onAppear {
@@ -175,6 +179,48 @@ struct RecordingDetailView: View {
                 bookmarksStrip
             }
 
+            if recording.transcriptionStatus == .failed {
+                HStack(alignment: .top, spacing: 10) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(AppTheme.danger)
+                        .padding(.top, 2)
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("转写失败")
+                            .font(.caption.weight(.bold))
+                            .foregroundStyle(AppTheme.danger)
+                        if !recording.transcriptionError.isEmpty {
+                            Text(recording.transcriptionError)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        if audioExists {
+                            HStack(spacing: 8) {
+                                Button("重试") {
+                                    retranscribe(languageCode: recording.languageCode, engine: nil)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .tint(AppTheme.ink)
+                                .controlSize(.mini)
+
+                                Menu("换引擎重转") {
+                                    ForEach(ASREngineType.allCases) { eng in
+                                        Button(eng.rawValue) {
+                                            retranscribe(languageCode: recording.languageCode, engine: eng)
+                                        }
+                                    }
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                            }
+                            .padding(.top, 2)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(10)
+                .background(AppTheme.danger.opacity(0.09), in: RoundedRectangle(cornerRadius: 12))
+            }
+
             if recording.transcriptEdited {
                 HStack {
                     Text("逐字稿已修订，建议重新生成 AI 摘要")
@@ -182,10 +228,11 @@ struct RecordingDetailView: View {
                     Spacer()
                     Button("重新分析") { runAIAnalysis() }
                         .buttonStyle(.borderedProminent)
+                        .tint(AppTheme.ink)
                         .controlSize(.mini)
                 }
                 .padding(8)
-                .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                .background(AppTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
             }
 
             Picker("视图", selection: $selectedSection) {
@@ -213,14 +260,42 @@ struct RecordingDetailView: View {
 
     @ToolbarContentBuilder
     private var detailToolbar: some ToolbarContent {
+        ToolbarItem(placement: .topBarLeading) {
+            Button {
+                dismiss()
+            } label: {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.left")
+                        .font(.subheadline.weight(.bold))
+                    Text("返回")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(AppTheme.cardSurface, in: Capsule())
+                .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+            }
+            .buttonStyle(.plain)
+        }
+
         ToolbarItemGroup(placement: .topBarTrailing) {
             Button {
                 recording.isStarred.toggle()
                 try? recording.modelContext?.save()
             } label: {
-                Image(systemName: recording.isStarred ? "star.fill" : "star")
-                    .foregroundStyle(recording.isStarred ? Color.yellow : Color.secondary)
+                HStack(spacing: 4) {
+                    Image(systemName: recording.isStarred ? "star.fill" : "star")
+                    Text(recording.isStarred ? "已星" : "标星")
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(recording.isStarred ? AppTheme.accent : Color.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(AppTheme.cardSurface, in: Capsule())
+                .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
             }
+            .buttonStyle(.plain)
 
             Menu {
                 Button {
@@ -272,13 +347,23 @@ struct RecordingDetailView: View {
                 if audioExists {
                     Divider()
                     Menu {
+                        ForEach(ASREngineType.allCases) { eng in
+                            Button(eng.rawValue) {
+                                retranscribe(languageCode: recording.languageCode, engine: eng)
+                            }
+                        }
+                    } label: {
+                        Label("更换引擎重新转写", systemImage: "waveform.badge.magnifyingglass")
+                    }
+
+                    Menu {
                         Button("自动识别（TinyLID）") {
-                            retranscribe(languageCode: "auto")
+                            retranscribe(languageCode: "auto", engine: nil)
                         }
                         Divider()
                         ForEach(OfflineModelID.allLanguages) { lang in
                             Button("\(lang.name)（\(lang.code)）") {
-                                retranscribe(languageCode: lang.code)
+                                retranscribe(languageCode: lang.code, engine: nil)
                             }
                         }
                     } label: {
@@ -286,7 +371,16 @@ struct RecordingDetailView: View {
                     }
                 }
             } label: {
-                Image(systemName: "ellipsis.circle")
+                HStack(spacing: 4) {
+                    Image(systemName: "ellipsis.circle")
+                    Text("更多")
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(.primary)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(AppTheme.cardSurface, in: Capsule())
+                .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
             }
         }
     }
@@ -490,7 +584,7 @@ struct RecordingDetailView: View {
             HStack(spacing: 6) {
                 let langLabel = recording.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: recording.languageCode)
                 let timingSuffix = recording.transcriptionDurationSeconds > 0
-                    ? " · 耗时 \(formatTime(recording.transcriptionDurationSeconds))"
+                    ? " · \(formatTime(recording.transcriptionDurationSeconds))"
                     : ""
                 Text("\(langLabel) · \(String(cachedSegments.count))段\(timingSuffix)")
                     .font(.caption)
@@ -499,6 +593,37 @@ struct RecordingDetailView: View {
                     .minimumScaleFactor(0.75)
                     .layoutPriority(1)
                 Spacer(minLength: 4)
+
+                Button {
+                    UIPasteboard.general.string = recording.fullTranscript
+                    copiedTranscriptTip = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                        copiedTranscriptTip = false
+                    }
+                } label: {
+                    Label(copiedTranscriptTip ? "已复制" : "复制全文", systemImage: copiedTranscriptTip ? "checkmark" : "doc.on.doc")
+                        .lineLimit(1)
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                if audioExists {
+                    Menu {
+                        ForEach(ASREngineType.allCases) { eng in
+                            Button(eng.rawValue) {
+                                retranscribe(languageCode: recording.languageCode, engine: eng)
+                            }
+                        }
+                    } label: {
+                        Label("重转", systemImage: "arrow.clockwise")
+                            .lineLimit(1)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         showTranscriptSearch.toggle()
@@ -518,11 +643,11 @@ struct RecordingDetailView: View {
                     if isCorrectingTranscript {
                         HStack(spacing: 4) {
                             ProgressView().controlSize(.mini)
-                            Text("纠错中...")
+                            Text("纠错中")
                                 .lineLimit(1)
                         }
                     } else {
-                        Label("AI 同音纠错", systemImage: "wand.and.stars")
+                        Label("纠错", systemImage: "wand.and.stars")
                             .lineLimit(1)
                     }
                 }
@@ -589,8 +714,8 @@ struct RecordingDetailView: View {
                             .font(.caption.monospacedDigit())
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
-                            .background(Color.orange.opacity(0.15), in: Capsule())
-                            .foregroundStyle(.orange)
+                            .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                            .foregroundStyle(AppTheme.accent)
                     }
                     .buttonStyle(.plain)
                 }
@@ -606,7 +731,7 @@ struct RecordingDetailView: View {
                         selectedTemplate = tpl
                     }
                     .buttonStyle(.bordered)
-                    .tint(selectedTemplate == tpl ? Color.blue : Color.secondary)
+                    .tint(selectedTemplate == tpl ? AppTheme.ink : Color.secondary)
                     .controlSize(.small)
                 }
                 Spacer()
@@ -751,7 +876,7 @@ struct RecordingDetailView: View {
                             try? recording.modelContext?.save()
                         } label: {
                             Image(systemName: todo.isCompleted ? "checkmark.circle.fill" : "circle")
-                                .foregroundStyle(todo.isCompleted ? Color.green : Color.secondary)
+                                .foregroundStyle(todo.isCompleted ? AppTheme.accent : Color.secondary)
                         }
                         Text(todo.title)
                             .strikethrough(todo.isCompleted)
@@ -762,8 +887,8 @@ struct RecordingDetailView: View {
                                 .font(.caption2)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
-                                .background(Color.green.opacity(0.15), in: Capsule())
-                                .foregroundStyle(.green)
+                                .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                                .foregroundStyle(AppTheme.accent)
                         }
 
                         Button(role: .destructive) {
@@ -859,7 +984,7 @@ struct RecordingDetailView: View {
         }
     }
 
-    private func retranscribe(languageCode: String) {
+    private func retranscribe(languageCode: String, engine: ASREngineType?) {
         player.stop()
         recording.languageCode = languageCode
         recording.segments = []
@@ -870,7 +995,7 @@ struct RecordingDetailView: View {
         recording.transcriptEdited = false
         try? recording.modelContext?.save()
         rebuildCachedData()
-        queueManager.enqueue(item: recording, modelManager: modelManager)
+        queueManager.enqueue(item: recording, modelManager: modelManager, overrideEngine: engine)
     }
 
     private func syncTodosToReminders() {
@@ -1100,11 +1225,11 @@ private struct HorizontalWaveformScrubber: View {
                 for bm in bookmarkTimestamps {
                     let bx = CGFloat(min(max(bm / duration, 0), 1)) * size.width
                     let dot = CGRect(x: bx - 2.5, y: 0, width: 5, height: 5)
-                    context.fill(Path(ellipseIn: dot), with: .color(.orange))
+                    context.fill(Path(ellipseIn: dot), with: .color(AppTheme.ink))
                 }
 
                 let thumb = CGRect(x: min(max(playX, 1.5), size.width - 1.5) - 1.5, y: 0, width: 3, height: size.height)
-                context.fill(Path(roundedRect: thumb, cornerRadius: 1.5), with: .color(Color.accentColor))
+                context.fill(Path(roundedRect: thumb, cornerRadius: 1.5), with: .color(AppTheme.accent))
             }
             .frame(width: w, height: h)
             .contentShape(Rectangle())
@@ -1156,6 +1281,8 @@ private struct TranscriptWaterfallRow: View {
                 leftTimelineGutter
                     .frame(width: gutterWidth)
                     .frame(maxHeight: .infinity)
+                    .contentShape(Rectangle())
+                    .onTapGesture(perform: onTapPlay)
             }
     }
 
@@ -1170,7 +1297,7 @@ private struct TranscriptWaterfallRow: View {
                 // 连续贯穿的单一垂直时间脊线（零错位、零断档）
                 if bottomY > topY {
                     let spineRect = CGRect(x: spineX - 0.75, y: topY, width: 1.5, height: bottomY - topY)
-                    let spineColor: Color = (isPlayed || isCurrent) ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.22)
+                    let spineColor: Color = (isPlayed || isCurrent) ? AppTheme.accent.opacity(0.45) : Color.secondary.opacity(0.22)
                     context.fill(Path(spineRect), with: .color(spineColor))
                 }
 
@@ -1204,8 +1331,8 @@ private struct TranscriptWaterfallRow: View {
                         let w = max(4.0, CGFloat(amp) * maxBarW)
                         let barRect = CGRect(x: spineX - 7.0 - w, y: y, width: w, height: barH)
                         let barColor: Color = isCurrent
-                            ? Color.accentColor.opacity(0.88)
-                            : (isPlayed ? Color.accentColor.opacity(0.42) : Color.secondary.opacity(0.28))
+                            ? AppTheme.accent.opacity(0.88)
+                            : (isPlayed ? AppTheme.accent.opacity(0.42) : Color.secondary.opacity(0.28))
                         context.fill(Path(roundedRect: barRect, cornerRadius: 1.0), with: .color(barColor))
                     }
                 }
@@ -1213,21 +1340,20 @@ private struct TranscriptWaterfallRow: View {
                 // 时间节点圆点（与卡片首行中心精确齐平）
                 let radius: CGFloat = isCurrent ? 4.5 : 3.5
                 let dotRect = CGRect(x: spineX - radius, y: dotY - radius, width: radius * 2, height: radius * 2)
-                let fillColor: Color = isCurrent ? Color.accentColor : (hasBookmark ? Color.orange : Color(.systemBackground))
-                let strokeColor: Color = (isCurrent || isPlayed) ? Color.accentColor : (hasBookmark ? Color.orange : Color.secondary.opacity(0.45))
+                let fillColor: Color = isCurrent ? AppTheme.accent : (hasBookmark ? AppTheme.ink : Color(.systemBackground))
+                let strokeColor: Color = (isCurrent || isPlayed) ? AppTheme.accent : (hasBookmark ? AppTheme.ink : Color.secondary.opacity(0.45))
                 context.fill(Path(ellipseIn: dotRect), with: .color(fillColor))
                 context.stroke(Path(ellipseIn: dotRect), with: .color(strokeColor), lineWidth: 1.6)
             }
 
             Text(formatDisplayTimestamp(offset: segment.startTime, createdAt: createdAt, preferClock: preferClockTime))
                 .font(.system(size: 10.5, weight: isCurrent ? .bold : .semibold, design: .rounded).monospacedDigit())
-                .foregroundStyle(isCurrent ? Color.accentColor : (isPlayed ? Color.accentColor.opacity(0.8) : Color.secondary))
+                .foregroundStyle(isCurrent ? AppTheme.accent : (isPlayed ? AppTheme.accent.opacity(0.8) : Color.secondary))
                 .lineLimit(1)
                 .minimumScaleFactor(0.85)
                 .frame(width: gutterWidth - 11, alignment: .trailing)
                 .padding(.top, 8.5)
         }
-        .allowsHitTesting(false)
     }
 
     private var rightCard: some View {
@@ -1241,13 +1367,13 @@ private struct TranscriptWaterfallRow: View {
                                     .font(.caption2.weight(.medium))
                                     .padding(.horizontal, 6)
                                     .padding(.vertical, 1)
-                                    .background(Color.purple.opacity(0.14), in: Capsule())
-                                    .foregroundStyle(.purple)
+                                    .background(AppTheme.ink.opacity(0.08), in: Capsule())
+                                    .foregroundStyle(AppTheme.ink)
                             }
                             if hasBookmark {
                                 Label("重点", systemImage: "bookmark.fill")
                                     .font(.caption2.weight(.medium))
-                                    .foregroundStyle(.orange)
+                                    .foregroundStyle(AppTheme.accent)
                             }
                         }
                     }
@@ -1262,24 +1388,36 @@ private struct TranscriptWaterfallRow: View {
                             .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .stroke(Color.accentColor.opacity(0.55), lineWidth: 1)
+                                    .stroke(AppTheme.accent.opacity(0.55), lineWidth: 1)
                             )
                     } else {
                         Text(segment.text)
                             .font(.body)
                             .fontWeight(isCurrent ? .semibold : .regular)
+                            .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
 
                 if !isEditing {
-                    Button(action: onStartEdit) {
-                        Image(systemName: "pencil")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .padding(4)
+                    VStack(spacing: 4) {
+                        if audioExists {
+                            Button(action: onTapPlay) {
+                                Image(systemName: isCurrent ? "speaker.wave.2.fill" : "play.fill")
+                                    .font(.caption2)
+                                    .foregroundStyle(isCurrent ? AppTheme.accent : Color.secondary)
+                                    .padding(4)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        Button(action: onStartEdit) {
+                            Image(systemName: "pencil")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .padding(4)
+                        }
+                        .buttonStyle(.plain)
                     }
-                    .buttonStyle(.plain)
                 }
             }
 
@@ -1298,8 +1436,8 @@ private struct TranscriptWaterfallRow: View {
                         .font(.caption.weight(.semibold))
                         .padding(.horizontal, 12)
                         .padding(.vertical, 5)
-                        .background(Color.accentColor, in: Capsule())
-                        .foregroundStyle(.white)
+                        .background(AppTheme.ink, in: Capsule())
+                        .foregroundStyle(AppTheme.inkForeground)
                         .buttonStyle(.plain)
                 }
             }
@@ -1308,20 +1446,18 @@ private struct TranscriptWaterfallRow: View {
         .padding(.vertical, 8)
         .background(
             isEditing
-            ? Color.accentColor.opacity(0.10)
+            ? AppTheme.accent.opacity(0.10)
             : (isCurrent
-               ? Color.accentColor.opacity(0.13)
-               : (isSearchMatch ? Color.orange.opacity(0.14) : Color(.secondarySystemGroupedBackground))),
+               ? AppTheme.accent.opacity(0.12)
+               : (isSearchMatch ? AppTheme.ink.opacity(0.08) : AppTheme.cardSurface)),
             in: RoundedRectangle(cornerRadius: 12, style: .continuous)
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .stroke(
-                    isEditing ? Color.accentColor.opacity(0.45) : (isCurrent ? Color.accentColor.opacity(0.28) : Color.clear),
+                    isEditing ? AppTheme.accent.opacity(0.45) : (isCurrent ? AppTheme.accent.opacity(0.28) : Color.clear),
                     lineWidth: 0.8
                 )
         )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTapPlay)
     }
 }
