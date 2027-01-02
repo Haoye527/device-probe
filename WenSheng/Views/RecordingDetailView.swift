@@ -128,6 +128,18 @@ struct RecordingDetailView: View {
             .onChange(of: recording.segments.count) { _, _ in
                 rebuildCachedData()
             }
+            .onChange(of: recording.audioFileName) { _, _ in
+                let resumeTime = player.currentTime
+                let wasPlaying = player.isPlaying
+                player.load(url: audioExists ? recording.audioFileURL : nil, title: recording.title)
+                if resumeTime > 0 {
+                    if wasPlaying {
+                        player.play(from: resumeTime)
+                    } else {
+                        player.seek(to: resumeTime)
+                    }
+                }
+            }
             .onChange(of: recording.analyses.count) { _, _ in
                 rebuildExportCache()
             }
@@ -399,7 +411,7 @@ struct RecordingDetailView: View {
                     }
                 }
             )
-            .frame(width: 96)
+            .frame(width: 102)
             .frame(maxHeight: .infinity)
 
             ScrollViewReader { scrollProxy in
@@ -1205,7 +1217,7 @@ private struct LeftVerticalProgressRailView: View {
         phase: Double
     ) {
         let playY: CGFloat = CGFloat(progress) * size.height
-        let rulerWidth: CGFloat = 44
+        let rulerWidth: CGFloat = 46
         let waveLeft: CGFloat = rulerWidth + 2
         let waveWidth: CGFloat = max(size.width - waveLeft - 6, 22)
         let centerX: CGFloat = waveLeft + waveWidth * 0.5
@@ -1235,7 +1247,7 @@ private struct LeftVerticalProgressRailView: View {
             let ratio: Double = Double(k) / Double(tickIntervals)
             let tickY: CGFloat = CGFloat(ratio) * size.height
             let tickTime: TimeInterval = ratio * total
-            let hairline = CGRect(x: rulerWidth - 4, y: tickY, width: size.width - rulerWidth + 2, height: 0.6)
+            let hairline = CGRect(x: rulerWidth, y: tickY, width: size.width - rulerWidth - 2, height: 0.6)
             context.fill(Path(hairline), with: .color(Color.secondary.opacity(0.22)))
 
             let labelText: String = formatDisplayTimestamp(offset: tickTime, createdAt: baseDate, preferClock: preferClockTime)

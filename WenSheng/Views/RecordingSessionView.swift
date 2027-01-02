@@ -14,6 +14,7 @@ struct RecordingSessionView: View {
     @State private var errorMessage: String?
     @State private var isFinishing = false
     @State private var showCancelConfirm = false
+    @State private var switchedLangMidRecording = false
     @StateObject private var live = LiveTranscriptionService()
 
     var body: some View {
@@ -161,6 +162,7 @@ struct RecordingSessionView: View {
                 .padding(.horizontal)
                 .onChange(of: selectedLang) { _, newLang in
                     if recorder.isRecording {
+                        switchedLangMidRecording = true
                         live.start(languageCode: newLang, modelManager: modelManager)
                     }
                 }
@@ -200,7 +202,7 @@ struct RecordingSessionView: View {
                                 .foregroundStyle(.white)
                             Text(isFinishing
                                  ? "收尾中..."
-                                 : (queueManager.engineType == .tinyASR && !live.segments.isEmpty ? "完成保存" : "结束并转写"))
+                                 : (queueManager.engineType == .tinyASR && !switchedLangMidRecording && !live.segments.isEmpty ? "完成保存" : "结束并转写"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -327,9 +329,9 @@ struct RecordingSessionView: View {
             item.waveformSamples = result.waveform
             item.bookmarks = result.bookmarks.map { BookmarkMarker(timestamp: $0) }
 
-            // 若当前使用 TinyASR 且录音期间已实时产出逐字稿，直接复用结果并跳过重新转写；
-            // 仅当未产生实时文本（如缺模型/失败）或使用云端千问 / Apple 精转时才进入转写队列。
-            if queueManager.engineType == .tinyASR, !liveResult.segments.isEmpty {
+            // 若当前使用 TinyASR、未中途切换语种且录音期间已实时产出逐字稿，直接复用结果并跳过重新转写；
+            // 仅当未产生实时文本（如缺模型/失败）、中途切换过语种或使用云端千问 / Apple 精转时才进入转写队列。
+            if queueManager.engineType == .tinyASR, !switchedLangMidRecording, !liveResult.segments.isEmpty {
                 item.segments = liveResult.segments.map {
                     TranscriptSegment(startTime: $0.startTime, endTime: $0.endTime, text: $0.text)
                 }

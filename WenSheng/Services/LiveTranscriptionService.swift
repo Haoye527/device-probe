@@ -122,8 +122,9 @@ final class LiveTranscriptionService: ObservableObject {
     private func makeEventRelay() -> @Sendable (LiveCore.Event) -> Void {
         let service = self
         return { [weak service] event in
+            let target = service
             Task { @MainActor in
-                service?.apply(event)
+                target?.apply(event)
             }
         }
     }

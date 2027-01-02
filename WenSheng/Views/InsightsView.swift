@@ -132,6 +132,7 @@ struct InsightsView: View {
                 .padding(.horizontal)
                 .padding(.bottom, 72)
             }
+            .background(Color(.systemGroupedBackground))
             .navigationTitle("洞察")
             .onAppear {
                 if messages.isEmpty {

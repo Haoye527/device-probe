@@ -41,6 +41,7 @@ final class TranscriptionQueueManager: ObservableObject {
     private var waitingQueue: [RecordingItem] = []
     private var isRunningTask = false
     private var currentBgTaskID: UIBackgroundTaskIdentifier = .invalid
+    private var scopedBgTasks: [UUID: UIBackgroundTaskIdentifier] = [:]
 
     var isBusy: Bool { activeTitle != nil || pendingItem != nil }
 
@@ -104,7 +105,11 @@ final class TranscriptionQueueManager: ObservableObject {
 
         let ai = aiService
         let audioURL = item.audioFileURL
+        let bgToken = beginScopedBackgroundTask(name: "WenShengFinalizeLive")
         Task {
+            defer {
+                endScopedBackgroundTask(bgToken)
+            }
             if shouldAICorrect, let ai {
                 _ = try? await ai.correctTranscriptSegments(item.segments)
                 item.refreshPreviewSnippet()
@@ -116,6 +121,26 @@ final class TranscriptionQueueManager: ObservableObject {
                 try? item.modelContext?.save()
             }
         }
+    }
+
+    private func beginScopedBackgroundTask(name: String) -> UUID {
+        let token = UUID()
+        let manager = self
+        let taskID = UIApplication.shared.beginBackgroundTask(withName: name) {
+            Task { @MainActor in
+                manager.endScopedBackgroundTask(token)
+            }
+        }
+        if taskID != .invalid {
+            scopedBgTasks[token] = taskID
+        }
+        return token
+    }
+
+    private func endScopedBackgroundTask(_ token: UUID) {
+        guard let taskID = scopedBgTasks.removeValue(forKey: token),
+              taskID != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(taskID)
     }
 
     func importAudioURL(

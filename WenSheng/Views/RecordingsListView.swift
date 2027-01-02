@@ -41,6 +41,12 @@ struct RecordingsListView: View {
         }
     }
 
+    private static let monthFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy年MM月"
+        return f
+    }()
+
     private var groupedSections: [TimeGroupSection] {
         let items = filteredRecordings
         guard groupByTime else {
@@ -48,8 +54,7 @@ struct RecordingsListView: View {
         }
 
         let cal = Calendar.current
-        let monthFmt = DateFormatter()
-        monthFmt.dateFormat = "yyyy年MM月"
+        let weekAgo = cal.date(byAdding: .day, value: -7, to: Date())
 
         var buckets: [(id: String, title: String, items: [RecordingItem])] = []
         var bucketIndex: [String: Int] = [:]
@@ -63,11 +68,11 @@ struct RecordingsListView: View {
             } else if cal.isDateInYesterday(item.createdAt) {
                 key = "yesterday"
                 title = "昨天"
-            } else if let weekAgo = cal.date(byAdding: .day, value: -7, to: Date()), item.createdAt >= weekAgo {
+            } else if let weekAgo, item.createdAt >= weekAgo {
                 key = "week"
                 title = "近 7 天"
             } else {
-                let ym = monthFmt.string(from: item.createdAt)
+                let ym = Self.monthFormatter.string(from: item.createdAt)
                 key = ym
                 title = ym
             }
