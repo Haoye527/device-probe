@@ -1,0 +1,295 @@
+import Foundation
+import Combine
+import SwiftData
+import UIKit
+
+@MainActor
+final class TranscriptionQueueManager: ObservableObject {
+    @Published var activeTitle: String?
+    @Published var progress: Double = 0
+    @Published var missingModel: OfflineModelID?
+    @Published var pendingItem: RecordingItem?
+    @Published var queuedCount: Int = 0
+
+    @Published var engineType: ASREngineType {
+        didSet { UserDefaults.standard.set(engineType.rawValue, forKey: "asr_engine_type") }
+    }
+    @Published var highAccuracyBeam: Bool {
+        didSet { UserDefaults.standard.set(highAccuracyBeam, forKey: "asr_high_accuracy_beam") }
+    }
+    @Published var autoAICorrect: Bool {
+        didSet { UserDefaults.standard.set(autoAICorrect, forKey: "asr_auto_ai_correct") }
+    }
+    @Published var qwenBaseURL: String {
+        didSet { UserDefaults.standard.set(qwenBaseURL, forKey: "qwen_asr_base_url") }
+    }
+    @Published var qwenFlashModel: String {
+        didSet { UserDefaults.standard.set(qwenFlashModel, forKey: "qwen_asr_flash_model") }
+    }
+    @Published var qwenFiletransModel: String {
+        didSet { UserDefaults.standard.set(qwenFiletransModel, forKey: "qwen_asr_filetrans_model") }
+    }
+    @Published var qwenEnableITN: Bool {
+        didSet { UserDefaults.standard.set(qwenEnableITN, forKey: "qwen_asr_enable_itn") }
+    }
+    @Published var qwenEnableDiarization: Bool {
+        didSet { UserDefaults.standard.set(qwenEnableDiarization, forKey: "qwen_asr_diarization") }
+    }
+
+    weak var aiService: AIService?
+
+    private var waitingQueue: [RecordingItem] = []
+    private var isRunningTask = false
+
+    var isBusy: Bool { activeTitle != nil || pendingItem != nil }
+
+    init() {
+        let savedEngine = UserDefaults.standard.string(forKey: "asr_engine_type") ?? ASREngineType.tinyASR.rawValue
+        self.engineType = ASREngineType(rawValue: savedEngine) ?? .tinyASR
+        if UserDefaults.standard.object(forKey: "asr_high_accuracy_beam") == nil {
+            self.highAccuracyBeam = true
+        } else {
+            self.highAccuracyBeam = UserDefaults.standard.bool(forKey: "asr_high_accuracy_beam")
+        }
+        self.autoAICorrect = UserDefaults.standard.bool(forKey: "asr_auto_ai_correct")
+        self.qwenBaseURL = UserDefaults.standard.string(forKey: "qwen_asr_base_url") ?? QwenASREngine.defaultBaseURL
+        self.qwenFlashModel = UserDefaults.standard.string(forKey: "qwen_asr_flash_model") ?? QwenASREngine.defaultFlashModel
+        self.qwenFiletransModel = UserDefaults.standard.string(forKey: "qwen_asr_filetrans_model") ?? QwenASREngine.defaultFiletransModel
+        if UserDefaults.standard.object(forKey: "qwen_asr_enable_itn") == nil {
+            self.qwenEnableITN = true
+        } else {
+            self.qwenEnableITN = UserDefaults.standard.bool(forKey: "qwen_asr_enable_itn")
+        }
+        if UserDefaults.standard.object(forKey: "qwen_asr_diarization") == nil {
+            self.qwenEnableDiarization = true
+        } else {
+            self.qwenEnableDiarization = UserDefaults.standard.bool(forKey: "qwen_asr_diarization")
+        }
+    }
+
+    /// TinyASR 引擎（且非断点恢复任务）才需要校验本地模型。
+    private func missingModels(for item: RecordingItem, modelManager: ModelDownloadManager) -> [OfflineModelID] {
+        guard item.activeQwenTaskID.isEmpty, engineType == .tinyASR else { return [] }
+        var missing: [OfflineModelID] = []
+        if item.languageCode == "auto" {
+            let downloadedCount = OfflineModelID.languagePacks.filter { modelManager.isDownloaded($0) }.count
+            if downloadedCount == 0 {
+                missing.append(.zh)
+                if !modelManager.isDownloaded(.lid) { missing.append(.lid) }
+            } else if downloadedCount > 1 && !modelManager.isDownloaded(.lid) {
+                missing.append(.lid)
+            }
+        } else if let pack = OfflineModelID.pack(forLanguageCode: item.languageCode) {
+            if !modelManager.isDownloaded(pack) { missing.append(pack) }
+        }
+        if !modelManager.isDownloaded(.vad) { missing.append(.vad) }
+        return missing
+    }
+
+    func enqueue(item: RecordingItem, modelManager: ModelDownloadManager) {
+        if pendingItem?.id == item.id || waitingQueue.contains(where: { $0.id == item.id }) {
+            return
+        }
+        waitingQueue.append(item)
+        queuedCount = waitingQueue.count
+        processNextIfNeeded(modelManager: modelManager)
+    }
+
+    func importAudioURL(
+        _ url: URL,
+        recorder: AudioRecorderService,
+        modelManager: ModelDownloadManager,
+        modelContext: ModelContext
+    ) async throws {
+        let imported = try await recorder.importAudio(from: url)
+        let title = url.deletingPathExtension().lastPathComponent
+        let item = RecordingItem(
+            title: title.isEmpty ? "导入音频" : title,
+            duration: imported.duration,
+            audioFileName: imported.fileName,
+            languageCode: "auto"
+        )
+        item.waveformSamples = imported.waveform
+        modelContext.insert(item)
+        try? modelContext.save()
+        enqueue(item: item, modelManager: modelManager)
+    }
+
+    func downloadMissingAndResume(modelManager: ModelDownloadManager) {
+        guard let item = pendingItem else { return }
+        Task {
+            for model in missingModels(for: item, modelManager: modelManager) {
+                await modelManager.download(model)
+            }
+            self.missingModel = nil
+            if let first = missingModels(for: item, modelManager: modelManager).first {
+                self.missingModel = first
+                return
+            }
+            self.startTranscription(item: item, modelManager: modelManager)
+        }
+    }
+
+    func skipCurrentMissing(modelManager: ModelDownloadManager) {
+        pendingItem = nil
+        missingModel = nil
+        activeTitle = nil
+        progress = 0
+        processNextIfNeeded(modelManager: modelManager)
+    }
+
+    private func processNextIfNeeded(modelManager: ModelDownloadManager) {
+        guard !isRunningTask, missingModel == nil, pendingItem == nil else { return }
+        guard !waitingQueue.isEmpty else {
+            activeTitle = nil
+            queuedCount = 0
+            return
+        }
+        let next = waitingQueue.removeFirst()
+        queuedCount = waitingQueue.count
+
+        let missing = missingModels(for: next, modelManager: modelManager)
+        if let first = missing.first {
+            self.activeTitle = next.title
+            self.missingModel = first
+            self.pendingItem = next
+            self.progress = 0
+            return
+        }
+        startTranscription(item: next, modelManager: modelManager)
+    }
+
+    private func startTranscription(item: RecordingItem, modelManager: ModelDownloadManager) {
+        isRunningTask = true
+        pendingItem = item
+        activeTitle = item.title
+        progress = 0.15
+
+        // 申请 iOS 后台任务保活窗口，减少锁屏或切后台时千问任务/本地转写被系统提前挂起
+        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
+        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "WenShengTranscription") {
+            if bgTaskID != .invalid {
+                UIApplication.shared.endBackgroundTask(bgTaskID)
+                bgTaskID = .invalid
+            }
+        }
+
+        Task {
+            defer {
+                if bgTaskID != .invalid {
+                    UIApplication.shared.endBackgroundTask(bgTaskID)
+                    bgTaskID = .invalid
+                }
+            }
+
+            guard let url = item.audioFileURL else {
+                item.segments = [TranscriptSegment(startTime: 0, endTime: item.duration, text: "转写失败：找不到音频文件")]
+                item.refreshPreviewSnippet()
+                finishCurrentItem(item, modelManager: modelManager)
+                return
+            }
+            self.progress = 0.35
+
+            do {
+                let result: (segments: [TranscriptSegment], detectedLanguage: String?)
+                if !item.activeQwenTaskID.isEmpty {
+                    // 断点续轮询上次未完成的千问长音频任务
+                    let resumeBase = item.activeQwenBaseURL.isEmpty ? qwenBaseURL : item.activeQwenBaseURL
+                    result = try await QwenASREngine.shared.resumeFiletransTask(
+                        taskID: item.activeQwenTaskID,
+                        baseURL: resumeBase,
+                        apiKey: QwenASREngine.readAPIKey()
+                    )
+                    item.activeQwenTaskID = ""
+                    item.activeQwenBaseURL = ""
+                    item.activeQwenModel = ""
+                } else {
+                    switch engineType {
+                    case .tinyASR:
+                        result = try await TinyASRBridge.shared.transcribe(
+                            audioURL: url,
+                            languageCode: item.languageCode,
+                            modelDirectory: modelManager.modelsDirectory,
+                            highAccuracyBeam: highAccuracyBeam
+                        )
+                    case .appleSpeech:
+                        result = try await AppleSpeechEngine.shared.transcribe(
+                            audioURL: url,
+                            languageCode: item.languageCode
+                        )
+                    case .qwenASRFlash:
+                        result = try await QwenASREngine.shared.transcribe(
+                            audioURL: url,
+                            languageCode: item.languageCode,
+                            useFiletrans: false,
+                            baseURL: qwenBaseURL,
+                            apiKey: QwenASREngine.readAPIKey(),
+                            model: qwenFlashModel,
+                            enableITN: qwenEnableITN
+                        )
+                    case .qwenASRFiletrans:
+                        let baseAtSubmit = qwenBaseURL
+                        let modelAtSubmit = qwenFiletransModel
+                        result = try await QwenASREngine.shared.transcribe(
+                            audioURL: url,
+                            languageCode: item.languageCode,
+                            useFiletrans: true,
+                            baseURL: baseAtSubmit,
+                            apiKey: QwenASREngine.readAPIKey(),
+                            model: modelAtSubmit,
+                            enableITN: qwenEnableITN,
+                            enableDiarization: qwenEnableDiarization,
+                            onTaskIDCreated: { taskID in
+                                item.activeQwenTaskID = taskID
+                                item.activeQwenBaseURL = baseAtSubmit
+                                item.activeQwenModel = modelAtSubmit
+                                try? item.modelContext?.save()
+                            }
+                        )
+                        item.activeQwenTaskID = ""
+                        item.activeQwenBaseURL = ""
+                        item.activeQwenModel = ""
+                    }
+                }
+
+                self.progress = 0.78
+                item.segments = result.segments
+                if let detected = result.detectedLanguage {
+                    item.languageCode = detected
+                }
+
+                if autoAICorrect, let ai = aiService {
+                    self.progress = 0.85
+                    _ = try? await ai.correctTranscriptSegments(item.segments)
+                }
+                item.refreshPreviewSnippet()
+
+                if url.pathExtension.lowercased() == "caf",
+                   let m4aURL = await AudioRecorderService.compressCAFToM4A(at: url) {
+                    item.audioFileName = m4aURL.lastPathComponent
+                }
+                self.progress = 0.95
+            } catch {
+                // 非网络超时类的任务级终态失败才清除断点 taskID
+                let nsErr = error as NSError
+                if nsErr.domain == "QwenASR", (nsErr.code == -4 || nsErr.code == -5 || nsErr.code == 404) {
+                    item.activeQwenTaskID = ""
+                    item.activeQwenBaseURL = ""
+                    item.activeQwenModel = ""
+                }
+                item.segments = [TranscriptSegment(startTime: 0, endTime: item.duration, text: "转写失败：\(error.localizedDescription)")]
+                item.refreshPreviewSnippet()
+            }
+            try? item.modelContext?.save()
+            finishCurrentItem(item, modelManager: modelManager)
+        }
+    }
+
+    private func finishCurrentItem(_ item: RecordingItem, modelManager: ModelDownloadManager) {
+        self.progress = 1.0
+        self.isRunningTask = false
+        self.pendingItem = nil
+        self.activeTitle = nil
+        self.processNextIfNeeded(modelManager: modelManager)
+    }
+}

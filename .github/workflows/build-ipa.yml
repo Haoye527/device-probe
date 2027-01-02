@@ -1,0 +1,70 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Build WenSheng iOS (Unsigned IPA)
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Setup Rust & iOS target (TinyASR)
+        run: |
+          rustup target add aarch64-apple-ios
+          mkdir -p Vendor/TinyASR/lib Vendor/TinyASR/include
+
+      - name: Build TinyASR static library
+        run: |
+          git clone --depth 1 https://github.com/dkaraush/tinyasr.git /tmp/tinyasr
+          cd /tmp/tinyasr
+          cargo build --release --features c-api --target aarch64-apple-ios
+          cp target/aarch64-apple-ios/release/libtinyasr.a "$GITHUB_WORKSPACE/Vendor/TinyASR/lib/"
+          cp include/tinyasr.h include/tinylid.h "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
+          ls -lh "$GITHUB_WORKSPACE/Vendor/TinyASR/lib/" "$GITHUB_WORKSPACE/Vendor/TinyASR/include/"
+
+      - name: Generate Xcode Project
+        run: xcodegen generate
+
+      - name: Build Release App (Unsigned)
+        run: |
+          EXTRA_ARGS=()
+          if [ -f "Vendor/TinyASR/lib/libtinyasr.a" ]; then
+            echo "Linking libtinyasr.a (real TinyASR C API)"
+            EXTRA_ARGS+=("OTHER_LDFLAGS=-ltinyasr -lc++" "OTHER_SWIFT_FLAGS=-DTINYASR_LINKED")
+          else
+            echo "libtinyasr.a not found, building with Swift fallback engine"
+          fi
+
+          xcodebuild \
+            -project WenSheng.xcodeproj \
+            -scheme WenSheng \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            "${EXTRA_ARGS[@]}" \
+            clean build
+
+      - name: Package Unsigned IPA
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/*.app Payload/
+          zip -r WenSheng-unsigned.ipa Payload
+          ls -lh WenSheng-unsigned.ipa
+
+      - name: Upload Unsigned IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: WenSheng-unsigned-ipa
+          path: WenSheng-unsigned.ipa
