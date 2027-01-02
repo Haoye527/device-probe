@@ -19,6 +19,7 @@ struct InsightsView: View {
     }
 
     @EnvironmentObject private var aiService: AIService
+    @EnvironmentObject private var queueManager: TranscriptionQueueManager
     @Query(sort: \RecordingItem.createdAt, order: .reverse) private var recordings: [RecordingItem]
 
     @State private var scope = 0 // 0: 今天, 1: 近 7 天, 2: 仅看标星
@@ -26,6 +27,7 @@ struct InsightsView: View {
     @State private var messages: [InsightMessage] = []
     @State private var isLoading = false
     @State private var activeTask: Task<Void, Never>?
+    @FocusState private var isInputFocused: Bool
 
     private static let historyStorageKey = "insights_chat_history_v1"
 
@@ -50,28 +52,65 @@ struct InsightsView: View {
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 12) {
-                Picker("范围", selection: $scope) {
-                    Text("今天").tag(0)
-                    Text("近 7 天").tag(1)
-                    Text("仅看标星").tag(2)
+            VStack(spacing: 10) {
+                PrimaryTabHeader(title: "洞察") {
+                    if !messages.isEmpty {
+                        Button {
+                            activeTask?.cancel()
+                            activeTask = nil
+                            isLoading = false
+                            messages = []
+                            persistMessages()
+                        } label: {
+                            Text("清空")
+                                .font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 14)
+                                .frame(height: 34)
+                                .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                                .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
+                                .foregroundStyle(.primary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-                .pickerStyle(.segmented)
-                .padding(.horizontal)
+
+                HStack(spacing: 8) {
+                    Picker("范围", selection: $scope) {
+                        Text("今天").tag(0)
+                        Text("近 7 天").tag(1)
+                        Text("仅看标星").tag(2)
+                    }
+                    .pickerStyle(.segmented)
+
+                    Text("\(scopedRecordings.count) 条")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                }
+                .padding(.horizontal, 16)
 
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 8) {
                         ForEach(quickPrompts, id: \.self) { chip in
-                            Button(chip) {
+                            Button {
                                 question = chip
                                 askAI()
+                            } label: {
+                                Text(chip)
+                                    .font(.caption.weight(.medium))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 7)
+                                    .background(Color.accentColor.opacity(0.11), in: Capsule())
+                                    .foregroundStyle(Color.accentColor)
                             }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .buttonStyle(.plain)
+                            .fixedSize(horizontal: true, vertical: false)
                             .disabled(isLoading)
                         }
                     }
-                    .padding(.horizontal)
+                    .padding(.horizontal, 16)
                 }
 
                 ScrollViewReader { proxy in
@@ -82,16 +121,20 @@ struct InsightsView: View {
                                 systemImage: "sparkles",
                                 description: Text("当前范围包含 \(scopedRecordings.count) 条录音记录，优先检索 AI 摘要覆盖更多历史记录")
                             )
-                            .padding(.top, 36)
+                            .padding(.top, 32)
                         } else {
                             LazyVStack(alignment: .leading, spacing: 12) {
                                 ForEach(messages) { msg in
                                     messageBubble(msg)
                                 }
-                                Color.clear.frame(height: 1).id("insights_bottom")
+                                Color.clear.frame(height: 4).id("insights_bottom")
                             }
-                            .padding(.horizontal)
+                            .padding(.horizontal, 16)
                         }
+                    }
+                    .scrollDismissesKeyboard(.interactively)
+                    .onTapGesture {
+                        isInputFocused = false
                     }
                     .onChange(of: messages) { _, _ in
                         withAnimation(.easeOut(duration: 0.15)) {
@@ -100,73 +143,120 @@ struct InsightsView: View {
                     }
                 }
 
-                HStack(spacing: 8) {
-                    TextField("问问闻声 AI（支持多轮追问）...", text: $question)
-                        .textFieldStyle(.roundedBorder)
-                        .submitLabel(.send)
-                        .onSubmit {
-                            if !isLoading { askAI() }
-                        }
-
-                    if isLoading {
-                        Button {
-                            activeTask?.cancel()
-                            activeTask = nil
-                            isLoading = false
-                            persistMessages()
-                        } label: {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.title2)
-                                .foregroundStyle(.red)
-                        }
-                    } else {
-                        Button {
-                            askAI()
-                        } label: {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.title2)
-                        }
-                        .disabled(question.trimmingCharacters(in: .whitespaces).isEmpty)
-                    }
-                }
-                .padding(.horizontal)
-                .padding(.bottom, 72)
+                composerBar
             }
             .background(Color(.systemGroupedBackground))
-            .navigationTitle("洞察")
+            .toolbar(.hidden, for: .navigationBar)
             .onAppear {
                 if messages.isEmpty {
                     loadPersistedMessages()
                 }
             }
-            .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
-                    if !messages.isEmpty {
-                        Button("清空") {
-                            activeTask?.cancel()
-                            activeTask = nil
-                            isLoading = false
-                            messages = []
-                            persistMessages()
-                        }
-                    }
+        }
+    }
+
+    private var composerBar: some View {
+        let trimmedEmpty = question.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return HStack(alignment: .bottom, spacing: 8) {
+            TextField("问问闻声 AI（支持多轮追问）...", text: $question, axis: .vertical)
+                .lineLimit(1...4)
+                .font(.body)
+                .focused($isInputFocused)
+                .padding(.leading, 8)
+                .padding(.vertical, 6)
+
+            if isLoading {
+                Button {
+                    activeTask?.cancel()
+                    activeTask = nil
+                    isLoading = false
+                    persistMessages()
+                } label: {
+                    Image(systemName: "stop.fill")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 34, height: 34)
+                        .background(Color.red, in: Circle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityLabel("停止生成")
+            } else {
+                Button {
+                    isInputFocused = false
+                    askAI()
+                } label: {
+                    Image(systemName: "arrow.up")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(trimmedEmpty ? Color.secondary : Color.white)
+                        .frame(width: 34, height: 34)
+                        .background(
+                            trimmedEmpty ? Color.secondary.opacity(0.18) : Color.accentColor,
+                            in: Circle()
+                        )
+                }
+                .buttonStyle(.plain)
+                .disabled(trimmedEmpty)
+                .accessibilityLabel("发送问题")
             }
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 24, style: .continuous)
+                .stroke(isInputFocused ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.08), lineWidth: 1)
+        )
+        .shadow(color: .black.opacity(0.06), radius: 8, y: 2)
+        .padding(.horizontal, 16)
+        .padding(.top, 4)
+        .padding(.bottom, queueManager.isBusy ? 68 : 10)
+    }
+
+    private struct InsightCitation: Identifiable {
+        let id: String
+        let recording: RecordingItem
+        let seekTime: TimeInterval?
+        let label: String
     }
 
     @ViewBuilder
     private func messageBubble(_ msg: InsightMessage) -> some View {
+        let citations = msg.role == .assistant ? extractCitations(from: msg.content) : []
         HStack {
             if msg.role == .user { Spacer(minLength: 36) }
-            VStack(alignment: .leading, spacing: 4) {
+            VStack(alignment: .leading, spacing: 8) {
                 if msg.role == .assistant && msg.content.isEmpty && isLoading {
                     ProgressView("正在思考...")
                         .controlSize(.small)
                 } else if msg.role == .assistant {
-                    Text.markdown(msg.content)
-                        .font(.body)
-                        .textSelection(.enabled)
+                    MarkdownBlockView(source: msg.content)
+                    if !citations.isEmpty {
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(citations) { citation in
+                                    NavigationLink(
+                                        destination: RecordingDetailView(
+                                            recording: citation.recording,
+                                            initialSeekTime: citation.seekTime
+                                        )
+                                    ) {
+                                        HStack(spacing: 4) {
+                                            Image(systemName: "arrow.up.right.circle.fill")
+                                                .font(.caption2)
+                                            Text(citation.label)
+                                                .font(.caption2.weight(.medium))
+                                                .lineLimit(1)
+                                        }
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                                        .foregroundStyle(Color.accentColor)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
                 } else {
                     Text(msg.content)
                         .font(.body)
@@ -179,6 +269,65 @@ struct InsightsView: View {
             )
             if msg.role == .assistant { Spacer(minLength: 16) }
         }
+    }
+
+    /// 从回答文本的 `【标题 mm:ss】` / `【标题 HH:mm:ss】` 中解析并匹配本机录音与跳转时刻。
+    private func extractCitations(from content: String) -> [InsightCitation] {
+        guard !content.isEmpty, !recordings.isEmpty else { return [] }
+        let sortedRecordings = recordings.sorted { $0.title.count > $1.title.count }
+        guard let bracketRegex = try? NSRegularExpression(pattern: "【([^】]+)】") else { return [] }
+
+        let nsContent = content as NSString
+        let matches = bracketRegex.matches(in: content, range: NSRange(location: 0, length: nsContent.length))
+        var results: [InsightCitation] = []
+        var seen: Set<String> = []
+
+        for match in matches where match.numberOfRanges >= 2 {
+            let inner = nsContent.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let matchedRecording = sortedRecordings.first(where: { inner.contains($0.title) }) else {
+                continue
+            }
+            let remainder = inner.replacingOccurrences(of: matchedRecording.title, with: "")
+            let parsed = parseFirstTimestamp(in: remainder, recording: matchedRecording)
+            let dedupKey = "\(matchedRecording.id.uuidString)_\(parsed.map { Int($0) } ?? -1)"
+            guard !seen.contains(dedupKey) else { continue }
+            seen.insert(dedupKey)
+
+            let label: String
+            if let t = parsed {
+                label = "\(matchedRecording.title) · \(formatTime(t))"
+            } else {
+                label = matchedRecording.title
+            }
+            results.append(InsightCitation(id: dedupKey, recording: matchedRecording, seekTime: parsed, label: label))
+        }
+        return results
+    }
+
+    private func parseFirstTimestamp(in text: String, recording: RecordingItem) -> TimeInterval? {
+        guard let timeRegex = try? NSRegularExpression(pattern: "(\\d{1,2}):(\\d{2})(?::(\\d{2}))?") else { return nil }
+        let nsText = text as NSString
+        guard let match = timeRegex.firstMatch(in: text, range: NSRange(location: 0, length: nsText.length)) else {
+            return nil
+        }
+        let first = Int(nsText.substring(with: match.range(at: 1))) ?? 0
+        let second = Int(nsText.substring(with: match.range(at: 2))) ?? 0
+        let hasThird = match.range(at: 3).location != NSNotFound
+        let third = hasThird ? (Int(nsText.substring(with: match.range(at: 3))) ?? 0) : 0
+
+        let rawSeconds = TimeInterval(hasThird ? (first * 3600 + second * 60 + third) : (first * 60 + second))
+        if hasThird && rawSeconds > recording.duration + 1 {
+            // 可能是真实时钟时刻（如 13:26:01），换算为相对录制起点的偏移秒数
+            let cal = Calendar.current
+            let comps = cal.dateComponents([.hour, .minute, .second], from: recording.createdAt)
+            let startOfDaySec = TimeInterval((comps.hour ?? 0) * 3600 + (comps.minute ?? 0) * 60 + (comps.second ?? 0))
+            var delta = rawSeconds - startOfDaySec
+            if delta < 0 { delta += 86400 }
+            if delta >= 0 && delta <= recording.duration + 10 {
+                return min(delta, recording.duration)
+            }
+        }
+        return min(max(rawSeconds, 0), max(recording.duration, 0))
     }
 
     /// 摘要优先上下文构建：

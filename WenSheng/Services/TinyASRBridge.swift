@@ -90,8 +90,8 @@ final class TinyASRBridge {
             sumSq += centered * centered
         }
         let rms = sqrt(sumSq / Float(samples.count))
-        // 纯静音底噪（RMS < 0.0025）不放大，避免把底噪抬成误触发
-        guard rms > 0.0025, peak > 0.005 else { return }
+        // 纯静音与轻微呼吸底噪（RMS < 0.006）不放大，避免把环境底噪抬成误触发（如起音“Hello”）
+        guard rms > 0.006, peak > 0.015 else { return }
 
         let targetRMS: Float = 0.08
         let targetPeak: Float = 0.75
@@ -238,7 +238,13 @@ final class TinyASRBridge {
                                       endTime: totalSeconds,
                                       text: "（未识别到语音）")], detected)
         }
-        return (raw.map { TranscriptSegment(startTime: $0.start, endTime: $0.end, text: $0.text) }, detected)
+        let cleaned = Self.filterDriftedSegments(raw, languageCode: lang)
+        if cleaned.isEmpty {
+            return ([TranscriptSegment(startTime: 0,
+                                      endTime: totalSeconds,
+                                      text: "（未识别到语音）")], detected)
+        }
+        return (cleaned.map { TranscriptSegment(startTime: $0.start, endTime: $0.end, text: $0.text) }, detected)
         #else
         let preview = try Self.loadPCM16kPrefix(url: audioURL, maxSamples: 16000 * 30)
         guard !preview.isEmpty else {
@@ -252,6 +258,64 @@ final class TinyASRBridge {
             TranscriptSegment(startTime: duration * 0.45, endTime: duration, text: "通过 GitHub Actions 编译链接 libtinyasr.a 并下载模型后，这里输出 TinyASR 离线逐字稿。")
         ], nil)
         #endif
+    }
+
+    static func isChineseLanguageCode(_ code: String) -> Bool {
+        let lower = code.lowercased()
+        return lower == "zh" || lower.hasPrefix("zh-") || lower == "cmn"
+    }
+
+    static func containsCJK(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+        }
+    }
+
+    private static let whisperSilenceHallucinations: Set<String> = [
+        "hello", "hi", "hey", "you", "thank you", "thanks", "thanks for watching",
+        "thank you for watching", "bye", "bye bye", "goodbye", "subtitle", "subtitles",
+        "subscribe", "hmm", "uh", "um", "ah", "oh", "okay", "ok", "yes", "yeah",
+        "谢谢", "谢谢观看", "再见", "嗯"
+    ]
+
+    /// 判断是否为静音/呼吸声引发的短幻觉词（如中文起音误判 "Hello。"）。
+    static func isNoiseHallucination(_ text: String, duration: TimeInterval, languageCode: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return true }
+        let normalized = trimmed.lowercased()
+            .trimmingCharacters(in: CharacterSet.punctuationCharacters.union(.whitespacesAndNewlines))
+        if normalized.isEmpty { return true }
+
+        if whisperSilenceHallucinations.contains(normalized) {
+            if duration <= 3.5 || (isChineseLanguageCode(languageCode) && !containsCJK(trimmed)) {
+                return true
+            }
+        }
+        if isChineseLanguageCode(languageCode), !containsCJK(trimmed), duration <= 1.2, normalized.count <= 8 {
+            return true
+        }
+        return false
+    }
+
+    /// 过滤中文录音中混入的 Whisper 静音幻觉或整句英文漂移（如 "I'm gonna get this one."）。
+    static func filterDriftedSegments(_ segments: [ASRSegment], languageCode: String) -> [ASRSegment] {
+        let stage1 = segments.filter { !isNoiseHallucination($0.text, duration: $0.end - $0.start, languageCode: languageCode) }
+        guard isChineseLanguageCode(languageCode) else { return stage1 }
+
+        let cjkCount = stage1.filter { containsCJK($0.text) }.count
+        guard cjkCount >= 2 else { return stage1 }
+
+        return stage1.filter { seg in
+            if containsCJK(seg.text) { return true }
+            let wordCount = seg.text.split(whereSeparator: { $0.isWhitespace }).count
+            let segDuration = seg.end - seg.start
+            // 在明确以中文为主的上下文中，剔除孤立纯英文会话漂移短句
+            if wordCount >= 2 && segDuration <= 12.0 {
+                return false
+            }
+            return true
+        }
     }
 
     static func tinyASRLanguageCode(for code: String) -> String {

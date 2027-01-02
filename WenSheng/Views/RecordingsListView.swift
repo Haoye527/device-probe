@@ -9,7 +9,6 @@ struct RecordingsListView: View {
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
 
     @Query(sort: \RecordingItem.createdAt, order: .reverse) private var recordings: [RecordingItem]
-    @Binding var showRecorderSheet: Bool
 
     @AppStorage("prefer_clock_time") private var preferClockTime = true
     @AppStorage("group_recordings_by_time") private var groupByTime = true
@@ -88,34 +87,47 @@ struct RecordingsListView: View {
 
     var body: some View {
         NavigationStack {
-            ZStack(alignment: .bottomTrailing) {
-                VStack(spacing: 0) {
-                    categoryFilterBar
-                    recordingList
-                }
-                floatingRecordButton
-            }
-            .navigationTitle("闻声")
-            .toolbar {
-                ToolbarItemGroup(placement: .topBarTrailing) {
-                    Menu {
-                        Toggle(isOn: $groupByTime) {
-                            Label("按时间分组", systemImage: "calendar")
+            VStack(spacing: 0) {
+                PrimaryTabHeader(title: "闻声") {
+                    HStack(spacing: 2) {
+                        Menu {
+                            Toggle(isOn: $groupByTime) {
+                                Label("按时间分组", systemImage: "calendar")
+                            }
+                            Toggle(isOn: $preferClockTime) {
+                                Label("显示真实录制时刻", systemImage: "clock")
+                            }
+                        } label: {
+                            Image(systemName: "line.3.horizontal.decrease.circle")
+                                .font(.body.weight(.medium))
+                                .frame(width: 36, height: 34)
+                                .contentShape(Rectangle())
                         }
-                        Toggle(isOn: $preferClockTime) {
-                            Label("显示真实录制时刻", systemImage: "clock")
-                        }
-                    } label: {
-                        Image(systemName: "line.3.horizontal.decrease.circle")
-                    }
 
-                    Button {
-                        showImporter = true
-                    } label: {
-                        Label("导入", systemImage: "square.and.arrow.down")
+                        Divider()
+                            .frame(height: 18)
+
+                        Button {
+                            showImporter = true
+                        } label: {
+                            Image(systemName: "square.and.arrow.down")
+                                .font(.body.weight(.medium))
+                                .frame(width: 36, height: 34)
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("导入音频")
                     }
+                    .padding(.horizontal, 4)
+                    .background(Color(.secondarySystemGroupedBackground), in: Capsule())
+                    .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
+                    .foregroundStyle(.primary)
                 }
+                searchBar
+                categoryFilterBar
+                recordingList
             }
+            .background(Color(.systemGroupedBackground))
+            .toolbar(.hidden, for: .navigationBar)
             .fileImporter(
                 isPresented: $showImporter,
                 allowedContentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .aiff, .movie],
@@ -136,6 +148,32 @@ struct RecordingsListView: View {
                 await recoverInterruptedWork()
             }
         }
+    }
+
+    private var searchBar: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "magnifyingglass")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+            TextField("搜索标题、原话或说话人...", text: $searchText)
+                .font(.subheadline)
+                .submitLabel(.search)
+            if !searchText.isEmpty {
+                Button {
+                    searchText = ""
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.bottom, 4)
     }
 
     private var categoryFilterBar: some View {
@@ -167,12 +205,28 @@ struct RecordingsListView: View {
     @ViewBuilder
     private var recordingList: some View {
         List {
+            if !recordings.isEmpty {
+                Section {
+                    RecordingStatsCard(recordings: recordings)
+                        .listRowInsets(EdgeInsets(top: 0, leading: 0, bottom: 0, trailing: 0))
+                        .listRowBackground(Color.clear)
+                }
+            }
+
             if groupedSections.isEmpty {
-                ContentUnavailableView(
-                    "还没有语音记录",
-                    systemImage: "waveform",
-                    description: Text("点击右下角「开始录音」或右上角导入音频文件")
-                )
+                if recordings.isEmpty {
+                    ContentUnavailableView(
+                        "还没有语音记录",
+                        systemImage: "waveform",
+                        description: Text("点击底部「录音」标签开始录制，或右上角导入音频文件")
+                    )
+                } else {
+                    ContentUnavailableView(
+                        "当前筛选下暂无记录",
+                        systemImage: "magnifyingglass",
+                        description: Text("可切换上方分类胶囊或清空搜索关键词")
+                    )
+                }
             } else {
                 ForEach(groupedSections) { section in
                     Section {
@@ -186,15 +240,15 @@ struct RecordingsListView: View {
                     }
                 }
 
-                // 底部留白，避免最后几条记录被「开始录音」悬浮按钮与底部导航栏遮挡
+                // 底部留白，避免最后几条记录被底部悬浮 TabBar / 后台转写条遮挡
                 Color.clear
-                    .frame(height: queueManager.isBusy ? 148 : 96)
+                    .frame(height: queueManager.isBusy ? 148 : 84)
                     .listRowBackground(Color.clear)
                     .listRowSeparator(.hidden)
             }
         }
         .listStyle(.insetGrouped)
-        .searchable(text: $searchText, prompt: "搜索标题或原话...")
+        .contentMargins(.top, 4, for: .scrollContent)
     }
 
     @ViewBuilder
@@ -290,25 +344,6 @@ struct RecordingsListView: View {
             queueManager.enqueue(item: recovered, modelManager: modelManager)
         }
         try? modelContext.save()
-    }
-
-    private var floatingRecordButton: some View {
-        Button {
-            showRecorderSheet = true
-        } label: {
-            HStack(spacing: 8) {
-                Image(systemName: "mic.fill")
-                Text("开始录音")
-                    .fontWeight(.semibold)
-            }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 13)
-            .background(.red.gradient, in: Capsule())
-            .foregroundStyle(.white)
-            .shadow(color: .red.opacity(0.35), radius: 10, y: 5)
-        }
-        .padding(.trailing, 20)
-        .padding(.bottom, queueManager.isBusy ? 82 : 20)
     }
 
     private func handleImportResult(_ result: Result<[URL], Error>) {

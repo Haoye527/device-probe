@@ -25,6 +25,15 @@ final class AIService: ObservableObject {
         return profiles.first
     }
 
+    var firstConfiguredProfile: AIProfile? {
+        profiles.first { !apiKey(for: $0.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+    }
+
+    var hasAPIKeyForSelectedProfile: Bool {
+        guard let active = selectedProfile else { return false }
+        return !apiKey(for: active.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     var selectedProvider: AIProviderType {
         selectedProfile?.provider ?? .openai
     }
@@ -35,10 +44,24 @@ final class AIService: ObservableObject {
             self.profiles = decoded
             if let savedID = UserDefaults.standard.string(forKey: Self.selectedIDKey),
                let uuid = UUID(uuidString: savedID),
-               decoded.contains(where: { $0.id == uuid }) {
-                self.selectedProfileID = uuid
+               let savedProfile = decoded.first(where: { $0.id == uuid }) {
+                let savedHasKey = !KeychainHelper.read(for: Self.keychainAccount(for: savedProfile.id))
+                    .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                if !savedHasKey,
+                   let configured = decoded.first(where: {
+                       !KeychainHelper.read(for: Self.keychainAccount(for: $0.id))
+                           .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                   }) {
+                    self.selectedProfileID = configured.id
+                } else {
+                    self.selectedProfileID = uuid
+                }
             } else {
-                self.selectedProfileID = decoded.first?.id
+                let configured = decoded.first {
+                    !KeychainHelper.read(for: Self.keychainAccount(for: $0.id))
+                        .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
+                self.selectedProfileID = configured?.id ?? decoded.first?.id
             }
         } else {
             migrateLegacyProfiles()
@@ -203,7 +226,7 @@ final class AIService: ObservableObject {
         context: String,
         onDelta: @MainActor @escaping (String) -> Void
     ) async throws -> String {
-        let system = "你是用户的个人记忆库助手「闻声 AI」。请基于提供的历史录音记录回答问题，并在结论后标注引用的录音标题与时间点。"
+        let system = "你是用户的个人记忆库助手「闻声 AI」。请基于提供的历史录音记录回答问题，并在结论后使用【录音标题 mm:ss】格式标注引用来源（例如：【01月02日 13:38 录音 00:15】）。"
         var historyText = ""
         if !history.isEmpty {
             let recent = history.suffix(6).map { "\($0.role == "user" ? "用户" : "助手")：\($0.content)" }.joined(separator: "\n")

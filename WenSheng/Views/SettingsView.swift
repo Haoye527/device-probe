@@ -56,27 +56,33 @@ struct SettingsView: View {
 
     var body: some View {
         NavigationStack {
-            Form {
-                storageSection
-                recognitionEngineSection
-                modelsSection
-                aiProfilesSection
+            VStack(spacing: 0) {
+                PrimaryTabHeader(title: "设置")
 
-                // 底部留白，避免设置底部卡片与输入框被悬浮 TabBar / 后台转写条遮挡
-                Section {
-                    Color.clear
-                        .frame(height: queueManager.isBusy ? 148 : 96)
-                        .listRowBackground(Color.clear)
+                Form {
+                    storageSection
+                    recognitionEngineSection
+                    modelsSection
+                    aiProfilesSection
+
+                    // 底部留白，避免设置底部卡片与输入框被悬浮 TabBar / 后台转写条遮挡
+                    Section {
+                        Color.clear
+                            .frame(height: queueManager.isBusy ? 148 : 96)
+                            .listRowBackground(Color.clear)
+                    }
                 }
+                .contentMargins(.top, 4, for: .scrollContent)
+                .scrollDismissesKeyboard(.interactively)
             }
-            .scrollDismissesKeyboard(.interactively)
+            .background(Color(.systemGroupedBackground))
+            .toolbar(.hidden, for: .navigationBar)
             .toolbar {
                 ToolbarItemGroup(placement: .keyboard) {
                     Spacer()
                     Button("完成") { focusedField = nil }
                 }
             }
-            .navigationTitle("设置")
             .onAppear {
                 if let active = aiService.selectedProfile {
                     apiKeyInput = aiService.apiKey(for: active.id)
@@ -447,6 +453,15 @@ struct SettingsView: View {
                 }
                 .buttonStyle(.plain)
 
+                if !isSelected && hasKey {
+                    Button("设为默认") {
+                        aiService.selectProfile(profile)
+                    }
+                    .font(.caption2.weight(.medium))
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+
                 Button {
                     testSingleProfile(profile)
                 } label: {
@@ -570,9 +585,15 @@ struct SettingsView: View {
         Task {
             do {
                 try await aiService.testProfile(profile)
-                profileTestStatuses[profile.id] = "✅ 连接成功"
-                if profile.id == aiService.selectedProfile?.id {
+                if !aiService.hasAPIKeyForSelectedProfile, profile.id != aiService.selectedProfile?.id {
+                    aiService.selectProfile(profile)
+                    profileTestStatuses[profile.id] = "✅ 连接成功（当前默认未填 Key，已自动设为默认）"
                     testStatus = "✅ 连接成功"
+                } else {
+                    profileTestStatuses[profile.id] = "✅ 连接成功"
+                    if profile.id == aiService.selectedProfile?.id {
+                        testStatus = "✅ 连接成功"
+                    }
                 }
             } catch {
                 let msg = "❌ \(error.localizedDescription)"

@@ -162,6 +162,7 @@ private final class LiveCore: @unchecked Sendable {
     private var pending: [Float] = []
     private var onEvent: (@Sendable (Event) -> Void)?
     private var finished = false
+    private var currentLanguageCode = "zh-Hans"
     private var finalizedSegments: [LiveSegment] = []
     private var activeTokens: [TinyASRBridge.ASRWordToken] = []
 
@@ -259,6 +260,7 @@ private final class LiveCore: @unchecked Sendable {
 
     private func resetLocked() {
         finished = false
+        currentLanguageCode = "zh-Hans"
         pending = []
         finalizedSegments = []
         activeTokens = []
@@ -286,6 +288,7 @@ private final class LiveCore: @unchecked Sendable {
     }
 
     private func openSessionLocked(dir: URL, pack: OfflineModelID, languageCode: String) {
+        currentLanguageCode = languageCode
         let modelPath = dir.appendingPathComponent(pack.localFileName).path
         let vadPath = dir.appendingPathComponent(OfflineModelID.vad.localFileName).path
         var err = [CChar](repeating: 0, count: 512)
@@ -349,6 +352,29 @@ private final class LiveCore: @unchecked Sendable {
         }
     }
 
+    private func filterLiveWords(_ words: [TinyASRBridge.ASRWordToken]) -> [TinyASRBridge.ASRWordToken] {
+        var filteredTokens = words
+        if !filteredTokens.isEmpty {
+            let candidate = filteredTokens.reduce(into: "") { TinyASRBridge.appendWord($1.text, join: $1.join, to: &$0) }
+            let dur = (filteredTokens.last?.end ?? 0) - (filteredTokens.first?.start ?? 0)
+            if TinyASRBridge.isNoiseHallucination(candidate, duration: dur, languageCode: currentLanguageCode)
+                || isLikelyLiveDrift(candidate, duration: dur) {
+                filteredTokens = []
+            }
+        }
+        return filteredTokens
+    }
+
+    private func isLikelyLiveDrift(_ text: String, duration: TimeInterval) -> Bool {
+        guard TinyASRBridge.isChineseLanguageCode(currentLanguageCode),
+              !TinyASRBridge.containsCJK(text) else {
+            return false
+        }
+        let words = text.split(whereSeparator: { $0.isWhitespace }).count
+        let hasChineseHistory = finalizedSegments.contains { TinyASRBridge.containsCJK($0.text) }
+        return (hasChineseHistory && words >= 2 && duration <= 10.0) || (words == 1 && duration <= 2.5)
+    }
+
     private func emitLocked(_ json: String) {
         guard let data = json.data(using: .utf8),
               let events = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else {
@@ -357,7 +383,8 @@ private final class LiveCore: @unchecked Sendable {
         for event in events {
             switch event["type"] as? String {
             case "commit":
-                let words = TinyASRBridge.parseWordTokens(from: event["words"] as? [[String: Any]] ?? [])
+                let rawWords = TinyASRBridge.parseWordTokens(from: event["words"] as? [[String: Any]] ?? [])
+                let words = filterLiveWords(rawWords)
                 if !words.isEmpty {
                     activeTokens.append(contentsOf: words)
                     let grouped = TinyASRBridge.groupWords(activeTokens)
@@ -384,7 +411,7 @@ private final class LiveCore: @unchecked Sendable {
                 }
             case "replace":
                 finalizedSegments = []
-                activeTokens = TinyASRBridge.parseWordTokens(from: event["words"] as? [[String: Any]] ?? [])
+                activeTokens = filterLiveWords(TinyASRBridge.parseWordTokens(from: event["words"] as? [[String: Any]] ?? []))
                 let segs = TinyASRBridge.groupWords(activeTokens).map {
                     LiveSegment(startTime: $0.start, endTime: $0.end, text: $0.text)
                 }
@@ -401,7 +428,10 @@ private final class LiveCore: @unchecked Sendable {
                         TinyASRBridge.appendWord(token.text, join: token.join, to: &text)
                     }
                     let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if trimmed.isEmpty {
+                    let dur = (combined.last?.end ?? 0) - (combined.first?.start ?? 0)
+                    if trimmed.isEmpty
+                        || TinyASRBridge.isNoiseHallucination(trimmed, duration: dur, languageCode: currentLanguageCode)
+                        || isLikelyLiveDrift(trimmed, duration: dur) {
                         onEvent?(.partial(nil))
                     } else {
                         let start = combined.first?.start ?? activeTokens.last?.end ?? finalizedSegments.last?.endTime ?? 0

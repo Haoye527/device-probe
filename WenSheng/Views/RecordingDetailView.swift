@@ -13,6 +13,7 @@ struct RecordingDetailView: View {
     }
 
     @Bindable var recording: RecordingItem
+    var initialSeekTime: TimeInterval? = nil
     @EnvironmentObject private var aiService: AIService
     @EnvironmentObject private var modelManager: ModelDownloadManager
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
@@ -25,10 +26,10 @@ struct RecordingDetailView: View {
     @State private var analysisTask: Task<Void, Never>?
     @State private var aiError: String?
     @State private var editingSegment: TranscriptSegment?
-    @State private var editBuffer = ""
 
     @State private var showRenameAlert = false
     @State private var renameBuffer = ""
+    @State private var hasAppliedInitialSeek = false
     @State private var showAddTodoAlert = false
     @State private var newTodoTitle = ""
     @State private var remindersStatus: String?
@@ -48,7 +49,6 @@ struct RecordingDetailView: View {
     @State private var cachedExportMarkdown = ""
     @State private var activeSegmentID: UUID?
     @State private var scrollTargetID: UUID?
-    @State private var visibleSegmentTimes: [UUID: TimeInterval] = [:]
 
     private var player: AudioPlayerService { playerHolder.player }
 
@@ -57,28 +57,28 @@ struct RecordingDetailView: View {
         return FileManager.default.fileExists(atPath: url.path)
     }
 
-    private var visibleTimeSpan: ClosedRange<TimeInterval>? {
-        guard let minT = visibleSegmentTimes.values.min(),
-              let maxT = visibleSegmentTimes.values.max() else { return nil }
-        return minT...max(maxT, minT + 1.0)
-    }
-
     var body: some View {
         detailContentWithLifecycle
-            .alert("编辑逐字稿", isPresented: Binding(
-                get: { editingSegment != nil },
-                set: { if !$0 { editingSegment = nil } }
-            )) {
-                TextField("修正文字", text: $editBuffer)
-                Button("保存") {
-                    editingSegment?.text = editBuffer
-                    recording.transcriptEdited = true
-                    recording.refreshPreviewSnippet()
-                    try? recording.modelContext?.save()
-                    editingSegment = nil
-                    rebuildExportCache()
-                }
-                Button("取消", role: .cancel) { editingSegment = nil }
+            .sheet(item: $editingSegment) { seg in
+                SegmentEditorSheet(
+                    segment: seg,
+                    createdAt: recording.createdAt,
+                    preferClockTime: preferClockTime,
+                    audioExists: audioExists,
+                    onPlaySegment: {
+                        if audioExists {
+                            player.play(from: seg.startTime)
+                        }
+                    },
+                    onSave: { newText in
+                        seg.text = newText
+                        recording.transcriptEdited = true
+                        recording.refreshPreviewSnippet()
+                        try? recording.modelContext?.save()
+                        editingSegment = nil
+                        rebuildExportCache()
+                    }
+                )
             }
             .alert("重命名录音", isPresented: $showRenameAlert) {
                 TextField("输入标题", text: $renameBuffer)
@@ -108,11 +108,13 @@ struct RecordingDetailView: View {
 
     private var detailContentWithLifecycle: some View {
         detailBodyStack
-            .padding([.horizontal, .top])
+            .padding(.horizontal, 12)
+            .padding(.top, 6)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .background(Color(.systemGroupedBackground))
             .navigationTitle(recording.title)
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .tabBar)
             .toolbar { detailToolbar }
             .onAppear {
                 if audioExists, recording.isAudioCleaned {
@@ -124,6 +126,17 @@ struct RecordingDetailView: View {
                 player.load(url: audioExists ? recording.audioFileURL : nil, title: recording.title)
                 rebuildCachedData()
                 extractWaveformIfMissing()
+                if !hasAppliedInitialSeek, let seek = initialSeekTime {
+                    hasAppliedInitialSeek = true
+                    let clamped = min(max(seek, 0), max(recording.duration, 0))
+                    if audioExists {
+                        player.seek(to: clamped)
+                    }
+                    if let match = cachedSegments.first(where: { $0.endTime >= clamped }) ?? cachedSegments.last {
+                        activeSegmentID = match.id
+                        scrollTargetID = match.id
+                    }
+                }
             }
             .onChange(of: recording.segments.count) { _, _ in
                 rebuildCachedData()
@@ -156,14 +169,25 @@ struct RecordingDetailView: View {
     }
 
     private var detailBodyStack: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 8) {
             CompactPlayerHeaderView(
                 player: player,
                 audioExists: audioExists,
                 isAudioCleaned: recording.isAudioCleaned,
                 fallbackDuration: recording.duration,
                 baseDate: recording.createdAt,
-                preferClockTime: $preferClockTime
+                waveformSamples: recording.waveformSamples,
+                bookmarkTimestamps: sortedBookmarks.map { $0.timestamp },
+                preferClockTime: $preferClockTime,
+                onSeekAndSync: { targetTime in
+                    if audioExists {
+                        player.seek(to: targetTime)
+                    }
+                    if let targetID = segmentID(near: targetTime) {
+                        activeSegmentID = targetID
+                        scrollTargetID = targetID
+                    }
+                }
             )
 
             if !sortedBookmarks.isEmpty {
@@ -179,8 +203,8 @@ struct RecordingDetailView: View {
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
                 }
-                .padding(10)
-                .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+                .padding(8)
+                .background(Color.blue.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
             }
 
             Picker("视图", selection: $selectedSection) {
@@ -193,15 +217,14 @@ struct RecordingDetailView: View {
             if selectedSection == 0 {
                 ScrollView {
                     aiSummarySection
-                        .padding(.bottom, 96)
+                        .padding(.bottom, 20)
                 }
             } else if selectedSection == 1 {
-                transcriptWithLeftProgressBar
-                    .padding(.bottom, 88)
+                transcriptWaterfallView
             } else {
                 ScrollView {
                     todoSection
-                        .padding(.bottom, 96)
+                        .padding(.bottom, 20)
                 }
             }
         }
@@ -387,39 +410,21 @@ struct RecordingDetailView: View {
         return cachedSegments[best].id
     }
 
-    // MARK: - 左侧竖向动态声波时间线（支持放大/缩小/点选定位/与右侧对齐）+ 右侧逐字稿
+    // MARK: - 逐字稿时间线瀑布流（左侧时刻与声波逐段对齐右侧文字）
 
-    private var transcriptWithLeftProgressBar: some View {
-        HStack(alignment: .top, spacing: 10) {
-            LeftVerticalProgressRailView(
-                player: player,
-                audioExists: audioExists,
-                fallbackDuration: recording.duration,
-                baseDate: recording.createdAt,
-                preferClockTime: preferClockTime,
-                waveformSamples: recording.waveformSamples,
-                bookmarkTimestamps: sortedBookmarks.map { $0.timestamp },
-                segmentCount: cachedSegments.count,
-                visibleTimeSpan: visibleTimeSpan,
-                onSeekAndSync: { targetTime in
-                    if audioExists {
-                        player.seek(to: targetTime)
-                    }
-                    if let targetID = segmentID(near: targetTime) {
-                        activeSegmentID = targetID
-                        scrollTargetID = targetID
-                    }
-                }
-            )
-            .frame(width: 102)
-            .frame(maxHeight: .infinity)
+    private var transcriptWaterfallView: some View {
+        let totalDuration = max(player.duration > 0 ? player.duration : recording.duration, 0.01)
+        let firstID = cachedSegments.first?.id
+        let lastID = cachedSegments.last?.id
+
+        return VStack(spacing: 8) {
+            if !cachedSegments.isEmpty {
+                transcriptActionBar
+            }
 
             ScrollViewReader { scrollProxy in
                 ScrollView {
-                    LazyVStack(spacing: 10) {
-                        if !cachedSegments.isEmpty {
-                            transcriptActionBar
-                        }
+                    LazyVStack(spacing: 0) {
                         if cachedSegments.isEmpty {
                             Text("等待离线转写...")
                                 .font(.subheadline)
@@ -428,10 +433,15 @@ struct RecordingDetailView: View {
                                 .padding()
                         } else {
                             ForEach(cachedSegments) { seg in
-                                TranscriptSegmentRowView(
+                                TranscriptWaterfallRow(
                                     segment: seg,
                                     createdAt: recording.createdAt,
+                                    totalDuration: totalDuration,
                                     preferClockTime: preferClockTime,
+                                    waveformSamples: recording.waveformSamples,
+                                    audioExists: audioExists,
+                                    isFirst: seg.id == firstID,
+                                    isLast: seg.id == lastID,
                                     isCurrent: seg.id == activeSegmentID,
                                     isSearchMatch: matchedSegmentSet.contains(seg.id),
                                     hasBookmark: bookmarkedSegmentIDs.contains(seg.id),
@@ -441,20 +451,15 @@ struct RecordingDetailView: View {
                                         }
                                     },
                                     onTapEdit: {
-                                        editBuffer = seg.text
                                         editingSegment = seg
                                     }
                                 )
                                 .id(seg.id)
-                                .onAppear {
-                                    visibleSegmentTimes[seg.id] = seg.startTime
-                                }
-                                .onDisappear {
-                                    visibleSegmentTimes.removeValue(forKey: seg.id)
-                                }
                             }
                         }
                     }
+                    .padding(.top, 2)
+                    .padding(.bottom, 16)
                 }
                 .onChange(of: activeSegmentID) { _, newID in
                     guard player.isPlaying, let newID else { return }
@@ -476,12 +481,13 @@ struct RecordingDetailView: View {
 
     private var transcriptActionBar: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text("\(recording.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: recording.languageCode)) · \(cachedSegments.count) 段")
+            HStack(spacing: 6) {
+                Text("\(recording.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: recording.languageCode)) · \(String(cachedSegments.count))段")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.75)
+                    .layoutPriority(1)
                 Spacer(minLength: 4)
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
@@ -613,18 +619,14 @@ struct RecordingDetailView: View {
                         .font(.caption)
                     }
                     if !streamingMarkdown.isEmpty {
-                        Text.markdown(streamingMarkdown)
-                            .font(.body)
-                            .textSelection(.enabled)
+                        MarkdownBlockView(source: streamingMarkdown)
                     }
                 }
                 .padding()
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
             } else if let record = recording.analyses.first(where: { $0.templateRaw == selectedTemplate.rawValue }) {
-                Text.markdown(record.contentMarkdown)
-                    .font(.body)
-                    .textSelection(.enabled)
+                MarkdownBlockView(source: record.contentMarkdown)
                     .padding()
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
@@ -644,6 +646,16 @@ struct RecordingDetailView: View {
                     Text(aiError)
                         .font(.caption)
                         .foregroundStyle(.red)
+                    if !aiService.hasAPIKeyForSelectedProfile,
+                       let fallback = aiService.firstConfiguredProfile {
+                        Button("切换为已存 Key 的「\(fallback.name)」并生成") {
+                            aiService.selectProfile(fallback)
+                            self.aiError = nil
+                            runAIAnalysis()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
                 }
             } else {
                 VStack(spacing: 12) {
@@ -655,6 +667,16 @@ struct RecordingDetailView: View {
                         Text(aiError)
                             .font(.caption)
                             .foregroundStyle(.red)
+                        if !aiService.hasAPIKeyForSelectedProfile,
+                           let fallback = aiService.firstConfiguredProfile {
+                            Button("切换为已存 Key 的「\(fallback.name)」并生成") {
+                                aiService.selectProfile(fallback)
+                                self.aiError = nil
+                                runAIAnalysis()
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity)
@@ -892,7 +914,12 @@ private struct CompactPlayerHeaderView: View {
     let isAudioCleaned: Bool
     let fallbackDuration: TimeInterval
     let baseDate: Date
+    let waveformSamples: [Float]
+    let bookmarkTimestamps: [TimeInterval]
     @Binding var preferClockTime: Bool
+    let onSeekAndSync: (TimeInterval) -> Void
+
+    @State private var scrubPreviewTime: TimeInterval?
 
     private var effectiveDuration: TimeInterval {
         max(player.duration > 0 ? player.duration : fallbackDuration, 0.01)
@@ -903,499 +930,412 @@ private struct CompactPlayerHeaderView: View {
     }
 
     var body: some View {
-        HStack(spacing: 10) {
-            if audioExists {
-                Button {
-                    player.toggle()
-                } label: {
-                    Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
-                        .font(.system(size: 36))
-                        .foregroundStyle(Color.accentColor)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
+        let displayTime = scrubPreviewTime ?? player.currentTime
+        VStack(spacing: 8) {
+            HStack(spacing: 10) {
+                if audioExists {
                     Button {
-                        preferClockTime.toggle()
+                        player.toggle()
                     } label: {
-                        HStack(spacing: 4) {
-                            Text("\(formatDisplayTimestamp(offset: player.currentTime, createdAt: baseDate, preferClock: preferClockTime)) / \(formatDisplayTimestamp(offset: effectiveDuration, createdAt: baseDate, preferClock: preferClockTime))")
-                                .font(.subheadline.monospacedDigit().weight(.semibold))
+                        Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                            .font(.system(size: 34))
+                            .foregroundStyle(Color.accentColor)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        Button {
+                            preferClockTime.toggle()
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text("\(formatDisplayTimestamp(offset: displayTime, createdAt: baseDate, preferClock: preferClockTime)) / \(formatDisplayTimestamp(offset: effectiveDuration, createdAt: baseDate, preferClock: preferClockTime))")
+                                    .font(.subheadline.monospacedDigit().weight(.semibold))
+                                    .lineLimit(1)
+                                    .minimumScaleFactor(0.85)
+                                Image(systemName: preferClockTime ? "clock" : "timer")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .buttonStyle(.plain)
+
+                        if let loadError = player.loadError {
+                            Text(loadError)
+                                .font(.caption2)
+                                .foregroundStyle(.red)
+                        } else if preferClockTime {
+                            Text("已播 \(formatTime(displayTime)) / \(formatTime(effectiveDuration)) · \(player.skipSilence && !player.speechRanges.isEmpty ? "跳静音" : "完整")")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .minimumScaleFactor(0.85)
-                            Image(systemName: preferClockTime ? "clock" : "timer")
+                        } else {
+                            Text(player.skipSilence && !player.speechRanges.isEmpty ? "自动跳过中间静音段" : "完整连续播放")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
                     }
-                    .buttonStyle(.plain)
 
-                    if let loadError = player.loadError {
-                        Text(loadError)
-                            .font(.caption2)
-                            .foregroundStyle(.red)
-                    } else if preferClockTime {
-                        Text("已播 \(formatTime(player.currentTime)) / \(formatTime(effectiveDuration)) · \(player.skipSilence && !player.speechRanges.isEmpty ? "跳静音" : "完整")")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    } else {
-                        Text(player.skipSilence && !player.speechRanges.isEmpty ? "自动跳过中间静音段" : "完整连续播放")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
+                    Spacer()
 
-                Spacer()
-
-                Menu {
-                    ForEach([Float(1.0), 1.25, 1.5, 2.0], id: \.self) { rate in
-                        Button {
-                            player.setRate(rate)
-                        } label: {
-                            Label(rateLabel(rate), systemImage: player.playbackRate == rate ? "checkmark" : "speedometer")
+                    Menu {
+                        ForEach([Float(1.0), 1.25, 1.5, 2.0], id: \.self) { rate in
+                            Button {
+                                player.setRate(rate)
+                            } label: {
+                                Label(rateLabel(rate), systemImage: player.playbackRate == rate ? "checkmark" : "speedometer")
+                            }
                         }
+                    } label: {
+                        Text(rateLabel(player.playbackRate))
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 6)
+                            .background(Color.secondary.opacity(0.14), in: Capsule())
+                            .foregroundStyle(.primary)
                     }
-                } label: {
-                    Text(rateLabel(player.playbackRate))
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 6)
-                        .background(Color.secondary.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.primary)
-                }
 
-                Button {
-                    player.skipSilence.toggle()
-                } label: {
-                    Label(player.skipSilence ? "跳静音" : "全播", systemImage: player.skipSilence ? "forward.end.fill" : "waveform")
-                        .font(.caption.weight(.medium))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 6)
-                        .background(
-                            (player.skipSilence ? Color.accentColor : Color.secondary).opacity(0.14),
-                            in: Capsule()
-                        )
-                        .foregroundStyle(player.skipSilence ? Color.accentColor : Color.secondary)
+                    Button {
+                        player.skipSilence.toggle()
+                    } label: {
+                        Label(player.skipSilence ? "跳静音" : "全播", systemImage: player.skipSilence ? "forward.end.fill" : "waveform")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(
+                                (player.skipSilence ? Color.accentColor : Color.secondary).opacity(0.14),
+                                in: Capsule()
+                            )
+                            .foregroundStyle(player.skipSilence ? Color.accentColor : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Image(systemName: "waveform.slash")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(isAudioCleaned ? "原音频已清理（仅保留文字）" : "原音频文件不在了（仅保留文字）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Spacer()
+                    Text(formatTime(fallbackDuration))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
-            } else {
-                Image(systemName: "waveform.slash")
-                    .foregroundStyle(.secondary)
-                Text(isAudioCleaned ? "原音频已清理（仅保留文字）" : "原音频文件不在了（仅保留文字）")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Text(formatTime(fallbackDuration))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(.secondary)
+            }
+
+            if audioExists {
+                HorizontalWaveformScrubber(
+                    progress: min(max(displayTime / effectiveDuration, 0), 1),
+                    duration: effectiveDuration,
+                    waveformSamples: waveformSamples,
+                    speechRanges: player.speechRanges,
+                    bookmarkTimestamps: bookmarkTimestamps,
+                    onScrubChanged: { t in
+                        player.isScrubbing = true
+                        scrubPreviewTime = t
+                    },
+                    onScrubEnded: { t in
+                        player.isScrubbing = false
+                        scrubPreviewTime = nil
+                        onSeekAndSync(t)
+                    }
+                )
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 10)
+        .padding(.vertical, audioExists ? 9 : 8)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
     }
 }
 
-/// 左侧竖向声波时间轴：
-/// 1. 离散对称声波条（随音量长短变化），播放时伴随行进波纹与高亮推进动画；
-/// 2. 支持放大/缩小（按钮 + 双指捏合，最高匹配右侧文字长度密度）与点选/拖动精准定位并同步右侧滚动；
-/// 3. 半透明可见窗指示右侧当前阅读位置，确保左右对齐。
-private struct LeftVerticalProgressRailView: View {
-    @ObservedObject var player: AudioPlayerService
-    let audioExists: Bool
-    let fallbackDuration: TimeInterval
-    let baseDate: Date
-    let preferClockTime: Bool
+/// 播放器底部横向声波总览进度条：支持全段拖动快速寻址，同步定位下方逐字稿瀑布流。
+private struct HorizontalWaveformScrubber: View {
+    let progress: Double
+    let duration: TimeInterval
     let waveformSamples: [Float]
+    let speechRanges: [AudioPlayerService.SpeechRange]
     let bookmarkTimestamps: [TimeInterval]
-    let segmentCount: Int
-    let visibleTimeSpan: ClosedRange<TimeInterval>?
-    let onSeekAndSync: (TimeInterval) -> Void
-
-    @State private var zoomScale: CGFloat = 1.0
-    @State private var gestureBaseZoom: CGFloat = 1.0
-    @State private var scrubPreviewTime: TimeInterval?
-
-    private var total: TimeInterval {
-        max(player.duration > 0 ? player.duration : fallbackDuration, 0.01)
-    }
-
-    private var maxZoom: CGFloat {
-        // 录音越长/分段越多允许放得越大，便于精确点选与对齐文字长度
-        min(max(CGFloat(segmentCount) / 14.0, 8.0), 32.0)
-    }
+    let onScrubChanged: (TimeInterval) -> Void
+    let onScrubEnded: (TimeInterval) -> Void
 
     var body: some View {
-        let displayTime = scrubPreviewTime ?? player.currentTime
-        let progress = min(max(displayTime / total, 0), 1)
-
-        return VStack(spacing: 5) {
-            // 缩放按钮组：放大 / 当前倍率 / 缩小（加大触控热区）
-            HStack(spacing: 3) {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        zoomScale = max(1.0, zoomScale / 1.8)
-                    }
-                } label: {
-                    Image(systemName: "minus")
-                        .font(.system(size: 11, weight: .bold))
-                        .frame(width: 26, height: 24)
-                        .background(Color.accentColor.opacity(zoomScale <= 1.01 ? 0.05 : 0.12), in: Circle())
-                }
-                .disabled(zoomScale <= 1.01)
-
-                Text(zoomScale < 1.05 ? "全览" : "\(Int(round(zoomScale)))x")
-                    .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .frame(minWidth: 22)
-                    .lineLimit(1)
-
-                Button {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        zoomScale = min(maxZoom, zoomScale * 1.8)
-                    }
-                } label: {
-                    Image(systemName: "plus")
-                        .font(.system(size: 11, weight: .bold))
-                        .frame(width: 26, height: 24)
-                        .background(Color.accentColor.opacity(zoomScale >= maxZoom - 0.1 ? 0.05 : 0.12), in: Circle())
-                }
-                .disabled(zoomScale >= maxZoom - 0.1)
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(Color.accentColor)
-
-            Text(formatDisplayTimestamp(offset: displayTime, createdAt: baseDate, preferClock: preferClockTime))
-                .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
-                .foregroundStyle(Color.accentColor)
-                .lineLimit(1)
-
-            GeometryReader { outerGeo in
-                let viewportH = max(outerGeo.size.height, 80)
-                let contentH = viewportH * zoomScale
-                let playheadSlot = Int(progress * 120)
-
-                ScrollViewReader { railProxy in
-                    ScrollView(.vertical, showsIndicators: false) {
-                        ZStack(alignment: .top) {
-                            if zoomScale <= 1.05 {
-                                waveformCanvas(height: contentH, progress: progress)
-                                    .frame(width: outerGeo.size.width, height: contentH)
-                                    .contentShape(Rectangle())
-                                    .gesture(
-                                        DragGesture(minimumDistance: 0)
-                                            .onChanged { value in
-                                                let t = timeForY(value.location.y, totalHeight: contentH)
-                                                player.isScrubbing = true
-                                                scrubPreviewTime = t
-                                            }
-                                            .onEnded { value in
-                                                let t = timeForY(value.location.y, totalHeight: contentH)
-                                                player.isScrubbing = false
-                                                scrubPreviewTime = nil
-                                                onSeekAndSync(t)
-                                            }
-                                    )
-                            } else {
-                                waveformCanvas(height: contentH, progress: progress)
-                                    .frame(width: outerGeo.size.width, height: contentH)
-                                    .contentShape(Rectangle())
-                                    .onTapGesture { location in
-                                        let t = timeForY(location.y, totalHeight: contentH)
-                                        onSeekAndSync(t)
-                                    }
-                                    .gesture(
-                                        LongPressGesture(minimumDuration: 0.15)
-                                            .sequenced(before: DragGesture(minimumDistance: 0))
-                                            .onChanged { value in
-                                                if case .second(true, let drag?) = value {
-                                                    let t = timeForY(drag.location.y, totalHeight: contentH)
-                                                    player.isScrubbing = true
-                                                    scrubPreviewTime = t
-                                                }
-                                            }
-                                            .onEnded { value in
-                                                if case .second(true, let drag?) = value {
-                                                    let t = timeForY(drag.location.y, totalHeight: contentH)
-                                                    player.isScrubbing = false
-                                                    scrubPreviewTime = nil
-                                                    onSeekAndSync(t)
-                                                }
-                                            }
-                                    )
-                            }
-
-                            // 使用真实布局高度定位播放头锚点（offset 不改变 ScrollViewReader 锚点坐标）
-                            VStack(spacing: 0) {
-                                Color.clear
-                                    .frame(width: 1, height: max(0, min(contentH - 1, CGFloat(progress) * contentH)))
-                                Color.clear
-                                    .frame(width: 1, height: 1)
-                                    .id("rail_playhead")
-                            }
-                            .allowsHitTesting(false)
-                        }
-                    }
-                    .onChange(of: playheadSlot) { _, _ in
-                        guard zoomScale > 1.05, player.isPlaying || scrubPreviewTime != nil else { return }
-                        railProxy.scrollTo("rail_playhead", anchor: .center)
-                    }
-                    .onChange(of: zoomScale) { _, _ in
-                        DispatchQueue.main.async {
-                            railProxy.scrollTo("rail_playhead", anchor: .center)
-                        }
-                    }
-                }
-                .simultaneousGesture(
-                    MagnificationGesture()
-                        .onChanged { val in
-                            zoomScale = min(maxZoom, max(1.0, gestureBaseZoom * val))
-                        }
-                        .onEnded { _ in
-                            gestureBaseZoom = zoomScale
-                        }
-                )
-            }
-
-            Text(formatDisplayTimestamp(offset: total, createdAt: baseDate, preferClock: preferClockTime))
-                .font(.system(size: 10, weight: .regular, design: .rounded).monospacedDigit())
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-        }
-        .padding(.vertical, 6)
-        .padding(.horizontal, 3)
-        .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 14))
-        .onAppear { gestureBaseZoom = zoomScale }
-    }
-
-    private func waveformCanvas(height: CGFloat, progress: Double) -> some View {
-        // 先把绘制要用的值全部绑成不可变局部常量，再交给独立静态绘制函数，
-        // 避免 Canvas 闭包里混着视图状态访问导致 Release 全模块类型推导超时。
-        let totalValue: TimeInterval = total
-        let baseDateValue: Date = baseDate
-        let useClockTime: Bool = preferClockTime
-        let samples: [Float] = waveformSamples
-        let bookmarks: [TimeInterval] = bookmarkTimestamps
-        let span: ClosedRange<TimeInterval>? = visibleTimeSpan
-        let speechRanges: [AudioPlayerService.SpeechRange] = player.speechRanges
-        let playing: Bool = player.isPlaying
-        let hasAudio: Bool = audioExists
-        return TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !playing)) { timeline in
+        GeometryReader { geo in
+            let w = max(geo.size.width, 1)
+            let h = max(geo.size.height, 1)
             Canvas { context, size in
-                Self.drawWaveform(
-                    context: &context,
-                    size: size,
-                    progress: progress,
-                    total: totalValue,
-                    baseDate: baseDateValue,
-                    preferClockTime: useClockTime,
-                    waveformSamples: samples,
-                    bookmarkTimestamps: bookmarks,
-                    visibleTimeSpan: span,
-                    speechRanges: speechRanges,
-                    isPlaying: playing,
-                    audioExists: hasAudio,
-                    phase: timeline.date.timeIntervalSinceReferenceDate * 7.5
-                )
-            }
-        }
-    }
+                let pitch: CGFloat = 4.0
+                let barW: CGFloat = 2.2
+                let barCount = max(Int(size.width / pitch), 1)
+                let playX = CGFloat(progress) * size.width
 
-    private static func drawWaveform(
-        context: inout GraphicsContext,
-        size: CGSize,
-        progress: Double,
-        total: TimeInterval,
-        baseDate: Date,
-        preferClockTime: Bool,
-        waveformSamples: [Float],
-        bookmarkTimestamps: [TimeInterval],
-        visibleTimeSpan: ClosedRange<TimeInterval>?,
-        speechRanges: [AudioPlayerService.SpeechRange],
-        isPlaying: Bool,
-        audioExists: Bool,
-        phase: Double
-    ) {
-        let playY: CGFloat = CGFloat(progress) * size.height
-        let rulerWidth: CGFloat = 46
-        let waveLeft: CGFloat = rulerWidth + 2
-        let waveWidth: CGFloat = max(size.width - waveLeft - 6, 22)
-        let centerX: CGFloat = waveLeft + waveWidth * 0.5
-        let maxBarWidth: CGFloat = waveWidth
-
-        // 右侧文字当前可视区域在左侧时间轴上的对齐高亮带
-        if let span = visibleTimeSpan {
-            let topY: CGFloat = max(0, CGFloat(span.lowerBound / total) * size.height)
-            let botY: CGFloat = min(size.height, CGFloat(span.upperBound / total) * size.height)
-            let bandH: CGFloat = max(8, botY - topY)
-            let bandRect = CGRect(x: 2, y: topY, width: size.width - 4, height: bandH)
-            context.fill(Path(roundedRect: bandRect, cornerRadius: 4), with: .color(Color.accentColor.opacity(0.09)))
-        }
-
-        // 中间时间刻度尺（随缩放自动加密，支持真实时刻/相对偏移切换）
-        let tickIntervals: Int = {
-            if size.height < 220 { return 2 }
-            for candidate in [32, 16, 8, 4] {
-                if size.height / CGFloat(candidate) >= 72 {
-                    return candidate
+                for i in 0..<barCount {
+                    let x = CGFloat(i) * pitch + pitch * 0.5
+                    let ratio = Double(i) / Double(barCount)
+                    let amp: Float
+                    if !waveformSamples.isEmpty {
+                        let idx = min(waveformSamples.count - 1, max(0, Int(ratio * Double(waveformSamples.count))))
+                        amp = min(max(waveformSamples[idx], 0.14), 1.0)
+                    } else {
+                        let t = ratio * duration
+                        if speechRanges.contains(where: { t >= $0.start && t <= $0.end }) {
+                            amp = Float(0.45 + 0.4 * abs(sin(Double(i) * 0.6)))
+                        } else {
+                            amp = 0.16
+                        }
+                    }
+                    let barH = max(3, CGFloat(amp) * (size.height - 4))
+                    let rect = CGRect(x: x - barW * 0.5, y: (size.height - barH) * 0.5, width: barW, height: barH)
+                    let color: Color = x <= playX ? Color.accentColor : Color.secondary.opacity(0.32)
+                    context.fill(Path(roundedRect: rect, cornerRadius: 1), with: .color(color))
                 }
+
+                for bm in bookmarkTimestamps {
+                    let bx = CGFloat(min(max(bm / duration, 0), 1)) * size.width
+                    let dot = CGRect(x: bx - 2.5, y: 0, width: 5, height: 5)
+                    context.fill(Path(ellipseIn: dot), with: .color(.orange))
+                }
+
+                let thumb = CGRect(x: min(max(playX, 1.5), size.width - 1.5) - 1.5, y: 0, width: 3, height: size.height)
+                context.fill(Path(roundedRect: thumb, cornerRadius: 1.5), with: .color(Color.accentColor))
             }
-            return 4
-        }()
-
-        for k in 1..<tickIntervals {
-            let ratio: Double = Double(k) / Double(tickIntervals)
-            let tickY: CGFloat = CGFloat(ratio) * size.height
-            let tickTime: TimeInterval = ratio * total
-            let hairline = CGRect(x: rulerWidth, y: tickY, width: size.width - rulerWidth - 2, height: 0.6)
-            context.fill(Path(hairline), with: .color(Color.secondary.opacity(0.22)))
-
-            let labelText: String = formatDisplayTimestamp(offset: tickTime, createdAt: baseDate, preferClock: preferClockTime)
-            let label = Text(labelText)
-                .font(.system(size: 8.5, weight: .medium, design: .rounded).monospacedDigit())
-                .foregroundColor(Color.secondary.opacity(0.85))
-            context.draw(label, at: CGPoint(x: 2, y: tickY), anchor: .leading)
-        }
-
-        // 竖向对称离散声波条（更宽更清晰，每 4.5pt 一条）
-        let pitch: CGFloat = 4.5
-        let barThickness: CGFloat = 2.8
-        let count: Int = max(Int(size.height / pitch), 1)
-
-        for i in 0..<count {
-            let y: CGFloat = CGFloat(i) * pitch + pitch * 0.5
-            let barRatio: Double = Double(i) / Double(count)
-            var amp: Float = sampleAmplitude(
-                at: barRatio,
-                barIndex: i,
-                total: total,
-                waveformSamples: waveformSamples,
-                speechRanges: speechRanges
+            .frame(width: w, height: h)
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { value in
+                        let ratio = Double(min(max(value.location.x / w, 0), 1))
+                        onScrubChanged(ratio * duration)
+                    }
+                    .onEnded { value in
+                        let ratio = Double(min(max(value.location.x / w, 0), 1))
+                        onScrubEnded(ratio * duration)
+                    }
             )
-
-            // 播放时靠近播放头的波形条呈现行进动感波纹
-            let dist: CGFloat = abs(y - playY)
-            if isPlaying && dist < 26 {
-                let proximity: Double = 1.0 - Double(dist / 26.0)
-                let ripple: Double = 1.0 + 0.28 * proximity * (0.5 + 0.5 * sin(phase - Double(i) * 0.65))
-                amp = min(1.0, amp * Float(ripple))
-            }
-
-            let barW: CGFloat = max(3.5, CGFloat(amp) * maxBarWidth)
-            let rect = CGRect(
-                x: centerX - barW * 0.5,
-                y: y - barThickness * 0.5,
-                width: barW,
-                height: barThickness
-            )
-
-            let color: Color
-            if y <= playY {
-                color = (isPlaying && dist < 14) ? Color.accentColor : Color.accentColor.opacity(0.82)
-            } else {
-                color = Color.secondary.opacity(0.32)
-            }
-            context.fill(Path(roundedRect: rect, cornerRadius: barThickness * 0.5), with: .color(color))
         }
-
-        // 重点标记橙点
-        for ts in bookmarkTimestamps {
-            let markerY: CGFloat = min(max(CGFloat(ts / total) * size.height, 4), size.height - 4)
-            let dotRect = CGRect(x: size.width - 7, y: markerY - 3, width: 6, height: 6)
-            context.fill(Path(ellipseIn: dotRect), with: .color(Color.orange))
-        }
-
-        // 推进中的播放指针线与高亮点
-        if audioExists {
-            let clampedY: CGFloat = min(max(playY, 2), size.height - 2)
-            let lineRect = CGRect(x: waveLeft - 2, y: clampedY - 1, width: size.width - waveLeft, height: 2)
-            context.fill(Path(roundedRect: lineRect, cornerRadius: 1), with: .color(Color.accentColor))
-
-            let outerDot = CGRect(x: centerX - 5, y: clampedY - 5, width: 10, height: 10)
-            let innerDot = CGRect(x: centerX - 3, y: clampedY - 3, width: 6, height: 6)
-            context.fill(Path(ellipseIn: outerDot), with: .color(Color.white))
-            context.fill(Path(ellipseIn: innerDot), with: .color(Color.accentColor))
-        }
-    }
-
-    private static func sampleAmplitude(
-        at ratio: Double,
-        barIndex: Int,
-        total: TimeInterval,
-        waveformSamples: [Float],
-        speechRanges: [AudioPlayerService.SpeechRange]
-    ) -> Float {
-        let time: TimeInterval = ratio * total
-        if !waveformSamples.isEmpty {
-            let idx: Int = min(waveformSamples.count - 1, max(0, Int(ratio * Double(waveformSamples.count))))
-            let raw: Float = waveformSamples[idx]
-            return min(max(raw, 0.08), 1.0)
-        }
-        // 无波形数据时，依据人声区间与静音区间生成自然竖向声波起伏
-        if speechRanges.contains(where: { time >= $0.start && time <= $0.end }) {
-            let wave: Double = 0.45 + 0.45 * abs(sin(Double(barIndex) * 0.63) * cos(Double(barIndex) * 0.27))
-            return Float(wave)
-        }
-        return 0.09
-    }
-
-    private func timeForY(_ y: CGFloat, totalHeight: CGFloat) -> TimeInterval {
-        let clamped = min(max(y, 0), max(totalHeight, 1))
-        return Double(clamped / max(totalHeight, 1)) * total
+        .frame(height: 22)
     }
 }
 
-private struct TranscriptSegmentRowView: View {
+/// 瀑布流单行：左侧时间节点与段落声波条，与右侧逐字稿卡片精确同行对齐。
+private struct TranscriptWaterfallRow: View {
     let segment: TranscriptSegment
     let createdAt: Date
+    let totalDuration: TimeInterval
     let preferClockTime: Bool
+    let waveformSamples: [Float]
+    let audioExists: Bool
+    let isFirst: Bool
+    let isLast: Bool
     let isCurrent: Bool
     let isSearchMatch: Bool
     let hasBookmark: Bool
     let onTapPlay: () -> Void
     let onTapEdit: () -> Void
 
+    private var segmentAmplitudes: [Float] {
+        let count = 6
+        guard !waveformSamples.isEmpty else {
+            return [0.32, 0.72, 0.55, 0.85, 0.48, 0.28]
+        }
+        let startRatio = min(max(segment.startTime / max(totalDuration, 0.01), 0), 1)
+        let endRatio = min(max(max(segment.endTime, segment.startTime + 0.5) / max(totalDuration, 0.01), startRatio), 1)
+        return (0..<count).map { idx in
+            let r = startRatio + (endRatio - startRatio) * (Double(idx) / Double(max(count - 1, 1)))
+            let sampleIdx = min(waveformSamples.count - 1, max(0, Int(r * Double(waveformSamples.count))))
+            return min(max(waveformSamples[sampleIdx], 0.16), 1.0)
+        }
+    }
+
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
+        HStack(alignment: .top, spacing: 8) {
+            // 左侧时间节点 + 瀑布连接竖线与迷你竖向声波
+            VStack(spacing: 0) {
+                Rectangle()
+                    .fill(isFirst ? Color.clear : Color.secondary.opacity(0.2))
+                    .frame(width: 1.5, height: 10)
+
+                HStack(spacing: 4) {
                     Text(formatDisplayTimestamp(offset: segment.startTime, createdAt: createdAt, preferClock: preferClockTime))
-                        .font(.caption.monospacedDigit().weight(.medium))
-                        .foregroundStyle(isCurrent ? Color.accentColor : Color.blue)
+                        .font(.system(size: 11, weight: isCurrent ? .bold : .semibold, design: .rounded).monospacedDigit())
+                        .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+
+                    Circle()
+                        .fill(isCurrent ? Color.accentColor : (hasBookmark ? Color.orange : Color(.systemBackground)))
+                        .frame(width: isCurrent ? 9 : 7, height: isCurrent ? 9 : 7)
+                        .overlay(
+                            Circle()
+                                .stroke(isCurrent ? Color.accentColor : (hasBookmark ? Color.orange : Color.secondary.opacity(0.45)), lineWidth: 1.5)
+                        )
+                }
+
+                HStack(spacing: 4) {
+                    if audioExists || !waveformSamples.isEmpty {
+                        VStack(spacing: 2) {
+                            ForEach(Array(segmentAmplitudes.enumerated()), id: \.offset) { _, amp in
+                                Capsule()
+                                    .fill(isCurrent ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.28))
+                                    .frame(width: max(4, CGFloat(amp) * 26), height: 2.2)
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.top, 5)
+                    } else {
+                        Spacer(minLength: 0)
+                    }
+
+                    Rectangle()
+                        .fill(isLast ? Color.clear : Color.secondary.opacity(0.2))
+                        .frame(width: 1.5)
+                        .frame(maxHeight: .infinity)
+                }
+                .padding(.trailing, 3)
+            }
+            .frame(width: 70)
+
+            // 右侧逐字稿内容卡片（首行与左侧时刻完全水平齐平）
+            HStack(alignment: .top, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
+                    if !segment.speakerLabel.isEmpty || hasBookmark {
+                        HStack(spacing: 6) {
+                            if !segment.speakerLabel.isEmpty {
+                                Text(segment.speakerLabel)
+                                    .font(.caption2.weight(.medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1)
+                                    .background(Color.purple.opacity(0.14), in: Capsule())
+                                    .foregroundStyle(.purple)
+                            }
+                            if hasBookmark {
+                                Label("重点", systemImage: "bookmark.fill")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(.orange)
+                            }
+                        }
+                    }
+
+                    Text(segment.text)
+                        .font(.body)
+                        .fontWeight(isCurrent ? .semibold : .regular)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                Button(action: onTapEdit) {
+                    Image(systemName: "pencil")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(4)
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 9)
+            .background(
+                isCurrent
+                ? Color.accentColor.opacity(0.14)
+                : (isSearchMatch ? Color.orange.opacity(0.14) : Color(.secondarySystemGroupedBackground)),
+                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+            )
+            .padding(.bottom, isLast ? 0 : 8)
+            .contentShape(Rectangle())
+            .onTapGesture(perform: onTapPlay)
+        }
+    }
+}
+
+private struct SegmentEditorSheet: View {
+    let segment: TranscriptSegment
+    let createdAt: Date
+    let preferClockTime: Bool
+    let audioExists: Bool
+    let onPlaySegment: () -> Void
+    let onSave: (String) -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var draftText: String
+    @FocusState private var isEditorFocused: Bool
+
+    init(
+        segment: TranscriptSegment,
+        createdAt: Date,
+        preferClockTime: Bool,
+        audioExists: Bool,
+        onPlaySegment: @escaping () -> Void,
+        onSave: @escaping (String) -> Void
+    ) {
+        self.segment = segment
+        self.createdAt = createdAt
+        self.preferClockTime = preferClockTime
+        self.audioExists = audioExists
+        self.onPlaySegment = onPlaySegment
+        self.onSave = onSave
+        self._draftText = State(initialValue: segment.text)
+    }
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Text(formatDisplayTimestamp(offset: segment.startTime, createdAt: createdAt, preferClock: preferClockTime))
+                        .font(.caption.monospacedDigit().weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 4)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+
                     if !segment.speakerLabel.isEmpty {
                         Text(segment.speakerLabel)
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1)
-                            .background(Color.purple.opacity(0.14), in: Capsule())
+                            .font(.caption.weight(.medium))
                             .foregroundStyle(.purple)
                     }
-                    if hasBookmark {
-                        Image(systemName: "bookmark.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
+
+                    Spacer()
+
+                    if audioExists {
+                        Button {
+                            onPlaySegment()
+                        } label: {
+                            Label("试听本段", systemImage: "play.circle.fill")
+                                .font(.caption.weight(.medium))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
                     }
                 }
-                Text(segment.text)
-                    .font(.body)
-                    .fontWeight(isCurrent ? .semibold : .regular)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
 
-            Button(action: onTapEdit) {
-                Image(systemName: "pencil")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                TextEditor(text: $draftText)
+                    .font(.body)
+                    .focused($isEditorFocused)
+                    .padding(8)
+                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
+                    )
+            }
+            .padding()
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle("编辑逐字稿")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("取消") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("保存") {
+                        let cleaned = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                        onSave(cleaned.isEmpty ? segment.text : cleaned)
+                        dismiss()
+                    }
+                    .fontWeight(.semibold)
+                }
+            }
+            .onAppear {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                    isEditorFocused = true
+                }
             }
         }
-        .padding(12)
-        .background(
-            isCurrent
-            ? Color.accentColor.opacity(0.14)
-            : (isSearchMatch ? Color.orange.opacity(0.14) : Color(.secondarySystemGroupedBackground)),
-            in: RoundedRectangle(cornerRadius: 12)
-        )
-        .contentShape(Rectangle())
-        .onTapGesture(perform: onTapPlay)
+        .presentationDetents([.medium, .large])
     }
 }
