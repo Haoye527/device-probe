@@ -17,11 +17,13 @@ struct TranscriptionFailureBanner: Identifiable, Equatable {
 @MainActor
 final class TranscriptionQueueManager: ObservableObject {
     @Published var activeTitle: String?
+    @Published var activeStageLabel: String = ""
     @Published var progress: Double = 0
     @Published var missingModel: OfflineModelID?
     @Published var pendingItem: RecordingItem?
     @Published var queuedCount: Int = 0
     @Published var latestFailureBanner: TranscriptionFailureBanner?
+    @Published var isDetailViewPresented: Bool = false
 
     @Published var engineType: ASREngineType {
         didSet { UserDefaults.standard.set(engineType.rawValue, forKey: "asr_engine_type") }
@@ -56,12 +58,16 @@ final class TranscriptionQueueManager: ObservableObject {
     @Published var qwen429AutoFallback: Bool {
         didSet { UserDefaults.standard.set(qwen429AutoFallback, forKey: "qwen_asr_429_auto_fallback") }
     }
+    @Published var qwenLongAudioAutoFiletrans: Bool {
+        didSet { UserDefaults.standard.set(qwenLongAudioAutoFiletrans, forKey: "qwen_asr_long_audio_auto_filetrans") }
+    }
 
     weak var aiService: AIService?
 
     private var waitingQueue: [RecordingItem] = []
     private var engineOverrides: [UUID: ASREngineType] = [:]
     private var isRunningTask = false
+    private var activeTranscriptionTask: Task<Void, Never>?
     private var currentBgTaskID: UIBackgroundTaskIdentifier = .invalid
     private var scopedBgTasks: [UUID: UIBackgroundTaskIdentifier] = [:]
 
@@ -101,6 +107,11 @@ final class TranscriptionQueueManager: ObservableObject {
             self.qwen429AutoFallback = true
         } else {
             self.qwen429AutoFallback = UserDefaults.standard.bool(forKey: "qwen_asr_429_auto_fallback")
+        }
+        if UserDefaults.standard.object(forKey: "qwen_asr_long_audio_auto_filetrans") == nil {
+            self.qwenLongAudioAutoFiletrans = true
+        } else {
+            self.qwenLongAudioAutoFiletrans = UserDefaults.standard.bool(forKey: "qwen_asr_long_audio_auto_filetrans")
         }
     }
 
@@ -266,7 +277,27 @@ final class TranscriptionQueueManager: ObservableObject {
         pendingItem = nil
         missingModel = nil
         activeTitle = nil
+        activeStageLabel = ""
         progress = 0
+        processNextIfNeeded(modelManager: modelManager)
+    }
+
+    func cancelCurrentTranscription(modelManager: ModelDownloadManager) {
+        activeTranscriptionTask?.cancel()
+        activeTranscriptionTask = nil
+        if let current = pendingItem {
+            current.transcriptionStatus = .failed
+            current.transcriptionError = "已手动取消转写"
+            try? current.modelContext?.save()
+            AppLogger.log(.warning, category: .transcription, "用户手动取消转写《\(current.title)》")
+        }
+        isRunningTask = false
+        pendingItem = nil
+        missingModel = nil
+        activeTitle = nil
+        activeStageLabel = ""
+        progress = 0
+        endBackgroundKeepAlive()
         processNextIfNeeded(modelManager: modelManager)
     }
 
@@ -295,14 +326,15 @@ final class TranscriptionQueueManager: ObservableObject {
         isRunningTask = true
         pendingItem = item
         activeTitle = item.title
-        progress = 0.15
+        activeStageLabel = "准备音频"
+        progress = 0.08
         item.transcriptionStatus = .transcribing
         item.transcriptionError = ""
         let targetEngine = engineOverrides.removeValue(forKey: item.id) ?? engineType
 
         beginBackgroundKeepAlive()
 
-        Task {
+        activeTranscriptionTask = Task {
             defer {
                 endBackgroundKeepAlive()
             }
@@ -320,17 +352,27 @@ final class TranscriptionQueueManager: ObservableObject {
                 finishCurrentItem(item, modelManager: modelManager)
                 return
             }
-            self.progress = 0.35
+            self.progress = 0.16
 
             let startWallTime = Date()
             var usedEngineName = targetEngine.shortTitle
+            var asrSeconds: Double = 0
+            var aiCorrectSeconds: Double = 0
+            var compressSeconds: Double = 0
+            var aiTitleSeconds: Double = 0
+            var flashMetrics: QwenASREngine.FlashRunMetrics?
+
+            AppLogger.log(.info, category: .transcription, "开始转写《\(item.title)》", detail: "引擎：\(targetEngine.rawValue) · 音频：\(formatTime(item.duration))")
 
             do {
+                try Task.checkCancellation()
+                let asrStart = Date()
                 let result: (segments: [TranscriptSegment], detectedLanguage: String?)
                 if !item.activeQwenTaskID.isEmpty {
                     // 断点续轮询上次未完成的千问长音频任务
                     let resumeBase = item.activeQwenBaseURL.isEmpty ? qwenBaseURL : item.activeQwenBaseURL
                     usedEngineName = "千问长音频"
+                    activeStageLabel = "云端轮询"
                     result = try await QwenASREngine.shared.resumeFiletransTask(
                         taskID: item.activeQwenTaskID,
                         baseURL: resumeBase,
@@ -343,6 +385,7 @@ final class TranscriptionQueueManager: ObservableObject {
                     switch targetEngine {
                     case .tinyASR:
                         usedEngineName = "TinyASR 离线"
+                        activeStageLabel = "离线识别"
                         result = try await TinyASRBridge.shared.transcribe(
                             audioURL: url,
                             languageCode: item.languageCode,
@@ -351,16 +394,18 @@ final class TranscriptionQueueManager: ObservableObject {
                         )
                     case .appleSpeech:
                         usedEngineName = "苹果系统"
+                        activeStageLabel = "系统识别"
                         result = try await AppleSpeechEngine.shared.transcribe(
                             audioURL: url,
                             languageCode: item.languageCode
                         )
                     case .qwenASR:
-                        // 极速并发模式默认启用：全时长走 30-45s 静音切片 + 多 API 池高并发（约 1 分钟出稿）；
-                        // 关闭极速并发且录音 > 3 分钟时走 Filetrans 云端长音频异步识别（支持说话人分离）。
-                        let preferFiletrans = !qwenFastConcurrentMode && item.duration > 180
+                        // 智能分流：≤ 20 分钟走 Flash 高并发切片（快速出稿）；> 20 分钟（开启超长智能分流或关闭极速并发时）走 Filetrans 长音频
+                        let preferFiletrans = (!qwenFastConcurrentMode && item.duration > 180)
+                            || (qwenLongAudioAutoFiletrans && item.duration > 20 * 60)
                         if preferFiletrans {
-                            usedEngineName = "千问长音频"
+                            usedEngineName = qwenFastConcurrentMode ? "千问长音频(智能)" : "千问长音频"
+                            activeStageLabel = "云端上传与识别"
                             let baseAtSubmit = qwenBaseURL
                             let modelAtSubmit = qwenFiletransModel
                             let qwenRes = try await QwenASREngine.shared.transcribe(
@@ -385,6 +430,7 @@ final class TranscriptionQueueManager: ObservableObject {
                             item.activeQwenModel = ""
                         } else {
                             usedEngineName = "千问极速并发"
+                            activeStageLabel = "并发切片识别"
                             do {
                                 let qwenRes = try await QwenASREngine.shared.transcribe(
                                     audioURL: url,
@@ -400,10 +446,11 @@ final class TranscriptionQueueManager: ObservableObject {
                                     concurrencyPerKey: qwenConcurrencyPerKey,
                                     expectedDuration: item.duration,
                                     onProgress: { [weak self] frac in
-                                        self?.progress = 0.20 + frac * 0.65
+                                        self?.progress = 0.18 + frac * 0.65
                                     }
                                 )
                                 result = (qwenRes.segments, qwenRes.detectedLanguage)
+                                flashMetrics = qwenRes.metrics
                                 if let fb = qwenRes.fallbackLabel {
                                     usedEngineName = fb
                                 }
@@ -413,6 +460,8 @@ final class TranscriptionQueueManager: ObservableObject {
                                 guard qwen429AutoFallback, nsErr.domain == "QwenASR", nsErr.code == 429 else {
                                     throw error
                                 }
+                                activeStageLabel = "本地兜底识别"
+                                AppLogger.log(.warning, category: .transcription, "云端全池 429 限流，触发本地端侧兜底")
                                 let localRes = try await fallbackLocalASR(
                                     item: item,
                                     audioURL: url,
@@ -424,8 +473,10 @@ final class TranscriptionQueueManager: ObservableObject {
                         }
                     }
                 }
+                asrSeconds = Date().timeIntervalSince(asrStart)
 
-                self.progress = 0.78
+                try Task.checkCancellation()
+                self.progress = 0.83
                 item.segments = result.segments
                 item.transcriptionStatus = .completed
                 item.transcriptionError = ""
@@ -434,21 +485,66 @@ final class TranscriptionQueueManager: ObservableObject {
                 }
 
                 if autoAICorrect, let ai = aiService {
-                    self.progress = 0.85
-                    _ = try? await ai.correctTranscriptSegments(item.segments)
+                    activeStageLabel = "AI 并发纠错"
+                    self.progress = 0.84
+                    let correctStart = Date()
+                    _ = try? await ai.correctTranscriptSegments(item.segments) { [weak self] frac in
+                        self?.progress = 0.84 + frac * 0.11
+                    }
+                    aiCorrectSeconds = Date().timeIntervalSince(correctStart)
                 }
                 item.refreshPreviewSnippet()
 
-                if url.pathExtension.lowercased() == "caf",
-                   let m4aURL = await AudioRecorderService.compressCAFToM4A(at: url) {
-                    item.audioFileName = m4aURL.lastPathComponent
+                if url.pathExtension.lowercased() == "caf" {
+                    activeStageLabel = "压缩音频"
+                    let compStart = Date()
+                    if let m4aURL = await AudioRecorderService.compressCAFToM4A(at: url) {
+                        item.audioFileName = m4aURL.lastPathComponent
+                    }
+                    compressSeconds = Date().timeIntervalSince(compStart)
                 }
-                item.transcriptionDurationSeconds = max(Date().timeIntervalSince(startWallTime), 0.1)
-                item.transcriptionEngineName = usedEngineName
-                self.progress = 0.90
 
+                activeStageLabel = "智能起名"
+                let titleStart = Date()
                 await applySmartTitleIfNeeded(for: item, ai: aiService)
-                self.progress = 0.98
+                aiTitleSeconds = Date().timeIntervalSince(titleStart)
+
+                let totalSeconds = max(Date().timeIntervalSince(startWallTime), 0.1)
+                // 记录纯粹的语音识别耗时，方便横向对比引擎真实速度；全阶段明细见日志分析中心
+                item.transcriptionDurationSeconds = max(asrSeconds, 0.1)
+                item.transcriptionEngineName = usedEngineName
+                self.progress = 0.99
+
+                let rec = TranscriptionTelemetryRecord(
+                    id: UUID(),
+                    timestamp: Date(),
+                    recordingTitle: item.title,
+                    audioDuration: item.duration,
+                    engineName: usedEngineName,
+                    totalSeconds: totalSeconds,
+                    asrSeconds: asrSeconds,
+                    aiCorrectSeconds: aiCorrectSeconds,
+                    compressSeconds: compressSeconds,
+                    aiTitleSeconds: aiTitleSeconds,
+                    sliceCount: flashMetrics?.sliceCount ?? 0,
+                    rateLimit429Count: flashMetrics?.rateLimit429Count ?? 0,
+                    retryCount: flashMetrics?.retryCount ?? 0,
+                    endpointSummary: flashMetrics?.endpointSummary ?? "",
+                    succeeded: true,
+                    errorMessage: ""
+                )
+                AppLogger.recordTranscription(rec)
+                AppLogger.log(
+                    .info,
+                    category: .transcription,
+                    "转写完成《\(item.title)》：ASR \(formatTime(asrSeconds)) / 总耗时 \(formatTime(totalSeconds))",
+                    detail: "AI纠错 \(formatTime(aiCorrectSeconds)) · 压缩 \(formatTime(compressSeconds)) · 段数 \(item.segments.count)"
+                )
+            } catch is CancellationError {
+                item.transcriptionStatus = .failed
+                item.transcriptionError = "已取消转写"
+                try? item.modelContext?.save()
+                return
             } catch {
                 // 非网络超时类的任务级终态失败才清除断点 taskID
                 let nsErr = error as NSError
@@ -464,6 +560,27 @@ final class TranscriptionQueueManager: ObservableObject {
                     title: item.title,
                     message: error.localizedDescription
                 )
+                let totalSeconds = max(Date().timeIntervalSince(startWallTime), 0.1)
+                let rec = TranscriptionTelemetryRecord(
+                    id: UUID(),
+                    timestamp: Date(),
+                    recordingTitle: item.title,
+                    audioDuration: item.duration,
+                    engineName: usedEngineName,
+                    totalSeconds: totalSeconds,
+                    asrSeconds: asrSeconds > 0 ? asrSeconds : totalSeconds,
+                    aiCorrectSeconds: aiCorrectSeconds,
+                    compressSeconds: compressSeconds,
+                    aiTitleSeconds: aiTitleSeconds,
+                    sliceCount: flashMetrics?.sliceCount ?? 0,
+                    rateLimit429Count: flashMetrics?.rateLimit429Count ?? 0,
+                    retryCount: flashMetrics?.retryCount ?? 0,
+                    endpointSummary: flashMetrics?.endpointSummary ?? "",
+                    succeeded: false,
+                    errorMessage: error.localizedDescription
+                )
+                AppLogger.recordTranscription(rec)
+                AppLogger.log(.error, category: .transcription, "转写失败《\(item.title)》", detail: error.localizedDescription)
             }
             try? item.modelContext?.save()
             finishCurrentItem(item, modelManager: modelManager)
@@ -526,7 +643,9 @@ final class TranscriptionQueueManager: ObservableObject {
     }
 
     private func finishCurrentItem(_ item: RecordingItem, modelManager: ModelDownloadManager) {
+        self.activeTranscriptionTask = nil
         self.progress = 1.0
+        self.activeStageLabel = ""
         self.isRunningTask = false
         self.pendingItem = nil
         self.activeTitle = nil

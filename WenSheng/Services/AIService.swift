@@ -174,9 +174,12 @@ final class AIService: ObservableObject {
             .trimmingCharacters(in: CharacterSet(charactersIn: "“”\"'。"))
     }
 
-    /// 针对离线 ASR 常见的中文同音错字与断句进行逐行上下文纠错，严格保留原分段时间戳。
+    /// 针对离线/云端 ASR 常见的中文同音错字与断句进行并发批处理上下文纠错（最多 5 路并发），严格保留原分段时间戳。
     @discardableResult
-    func correctTranscriptSegments(_ segments: [TranscriptSegment]) async throws -> Int {
+    func correctTranscriptSegments(
+        _ segments: [TranscriptSegment],
+        onProgress: (@MainActor (Double) -> Void)? = nil
+    ) async throws -> Int {
         let sorted = segments.sorted { $0.startTime < $1.startTime }
         let valid = sorted.filter { seg in
             let t = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -192,30 +195,67 @@ final class AIService: ObservableObject {
         请结合上下文仅修正同音错字、通顺度与标点，**必须严格保持每行开头的 `[序号]` 编号不变**，不要合并、拆分或删减任何行，也不要输出多余解释。
         """
 
-        var updatedCount = 0
-        let batchSize = 35
+        let batchSize = 60
+        var batches: [[TranscriptSegment]] = []
+        var payloads: [(index: Int, text: String)] = []
         var start = 0
         while start < valid.count {
             let end = min(start + batchSize, valid.count)
             let batch = Array(valid[start..<end])
             let input = batch.enumerated().map { idx, seg in "[\(idx)] \(seg.text)" }.joined(separator: "\n")
-            let output = try await sendPrompt(system: system, user: input)
+            payloads.append((batches.count, input))
+            batches.append(batch)
+            start = end
+        }
 
-            for rawLine in output.components(separatedBy: .newlines) {
-                let line = rawLine.trimmingCharacters(in: .whitespaces)
-                guard line.hasPrefix("["),
-                      let closeIdx = line.firstIndex(of: "]"),
-                      let idx = Int(line[line.index(after: line.startIndex)..<closeIdx]),
-                      idx >= 0, idx < batch.count else {
-                    continue
-                }
-                let corrected = String(line[line.index(after: closeIdx)...]).trimmingCharacters(in: .whitespaces)
-                if !corrected.isEmpty && batch[idx].text != corrected {
-                    batch[idx].text = corrected
-                    updatedCount += 1
+        let maxConcurrency = min(5, payloads.count)
+        var updatedCount = 0
+        var completed = 0
+
+        try await withThrowingTaskGroup(of: (Int, String?).self) { group in
+            var nextIdx = 0
+            for _ in 0..<maxConcurrency {
+                let item = payloads[nextIdx]
+                nextIdx += 1
+                group.addTask { [weak self] in
+                    guard let self else { return (item.index, nil) }
+                    let out = try await self.sendPrompt(system: system, user: item.text)
+                    return (item.index, out)
                 }
             }
-            start = end
+
+            while let (bIdx, output) = try await group.next() {
+                try Task.checkCancellation()
+                if let output {
+                    let batch = batches[bIdx]
+                    for rawLine in output.components(separatedBy: .newlines) {
+                        let line = rawLine.trimmingCharacters(in: .whitespaces)
+                        guard line.hasPrefix("["),
+                              let closeIdx = line.firstIndex(of: "]"),
+                              let idx = Int(line[line.index(after: line.startIndex)..<closeIdx]),
+                              idx >= 0, idx < batch.count else {
+                            continue
+                        }
+                        let corrected = String(line[line.index(after: closeIdx)...]).trimmingCharacters(in: .whitespaces)
+                        if !corrected.isEmpty && batch[idx].text != corrected {
+                            batch[idx].text = corrected
+                            updatedCount += 1
+                        }
+                    }
+                }
+                completed += 1
+                onProgress?(Double(completed) / Double(payloads.count))
+
+                if nextIdx < payloads.count {
+                    let item = payloads[nextIdx]
+                    nextIdx += 1
+                    group.addTask { [weak self] in
+                        guard let self else { return (item.index, nil) }
+                        let out = try await self.sendPrompt(system: system, user: item.text)
+                        return (item.index, out)
+                    }
+                }
+            }
         }
         return updatedCount
     }

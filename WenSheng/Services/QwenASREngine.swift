@@ -115,6 +115,13 @@ final class QwenASREngine: @unchecked Sendable {
         return url
     }
 
+    struct FlashRunMetrics: Sendable {
+        let sliceCount: Int
+        let rateLimit429Count: Int
+        let retryCount: Int
+        let endpointSummary: String
+    }
+
     func transcribe(
         audioURL: URL,
         languageCode: String,
@@ -130,7 +137,7 @@ final class QwenASREngine: @unchecked Sendable {
         expectedDuration: TimeInterval = 0,
         onProgress: (@MainActor (Double) -> Void)? = nil,
         onTaskIDCreated: (@MainActor (String) -> Void)? = nil
-    ) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?, fallbackLabel: String?) {
+    ) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?, fallbackLabel: String?, metrics: FlashRunMetrics?) {
         let credentials = try Self.resolvedCredentials(primaryBaseURL: baseURL, primaryAPIKey: apiKey)
         let primary = credentials[0]
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -147,7 +154,7 @@ final class QwenASREngine: @unchecked Sendable {
                 enableDiarization: enableDiarization,
                 onTaskIDCreated: onTaskIDCreated
             )
-            return (res.segments, res.detectedLanguage, nil)
+            return (res.segments, res.detectedLanguage, nil, nil)
         } else {
             do {
                 let res = try await transcribeFlashConcurrent(
@@ -160,12 +167,13 @@ final class QwenASREngine: @unchecked Sendable {
                     expectedDuration: expectedDuration,
                     onProgress: onProgress
                 )
-                return (res.segments, res.detectedLanguage, nil)
+                return (res.segments, res.detectedLanguage, nil, res.metrics)
             } catch {
                 let nsErr = error as NSError
                 guard allow429FallbackToFiletrans, nsErr.code == 429 else {
                     throw error
                 }
+                AppLogger.log(.warning, category: .network, "Flash 高并发全池触发 429，自动降级千问 Filetrans 异步通道")
                 // 429 二级兜底：Flash 并发切片全池均触及限流时，自动切换 Filetrans 单任务异步通道（只提交 1 次请求）
                 let ftModelClean = (fallbackFiletransModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let ftModel = ftModelClean.isEmpty ? Self.defaultFiletransModel : ftModelClean
@@ -183,7 +191,7 @@ final class QwenASREngine: @unchecked Sendable {
                             enableDiarization: enableDiarization,
                             onTaskIDCreated: onTaskIDCreated
                         )
-                        return (res.segments, res.detectedLanguage, "千问异步(429兜底)")
+                        return (res.segments, res.detectedLanguage, "千问异步(429兜底)", nil)
                     } catch {
                         lastFTError = error
                         if (error as NSError).code != 429 {
@@ -343,15 +351,17 @@ final class QwenASREngine: @unchecked Sendable {
         }
     }
 
-    /// 流式静音边界切片器：按 1 秒帧流式读取，在 30s~45s 窗口内寻找最低能量停顿点切分，跳过纯静音并控制内存占用。
+    /// 流式静音边界切片器：每次批量解码 10 秒音频减少线程切换开销，并在 30s~45s 窗口内寻找最低能量停顿点切分。
     private actor SliceFeeder {
         private let reader: TinyASRBridge.PCMWindowReader
         private let oneSecondSamples = 16000
+        private let batchReadSamples = 16000 * 10
         private let minSliceSeconds = 30
         private let maxSliceSeconds = 45
         private var nextChunkIndex = 0
         private var nextChunkStartSample = 0
         private var totalSamplesRead = 0
+        private var pendingReadBuffer: [Float] = []
         private var overflowSamples: [Float] = []
         private var reachedEOF = false
         private var processedSeconds: Double = 0
@@ -368,8 +378,27 @@ final class QwenASREngine: @unchecked Sendable {
             processedSeconds += seconds
         }
 
+        private func nextOneSecondFrame() async -> [Float]? {
+            if pendingReadBuffer.count < oneSecondSamples && !reachedEOF {
+                let block = await Task.detached(priority: .userInitiated) {
+                    self.reader.nextWindow(maxSamples: self.batchReadSamples)
+                }.value
+                if let block, !block.isEmpty {
+                    pendingReadBuffer.append(contentsOf: block)
+                    totalSamplesRead += block.count
+                } else {
+                    reachedEOF = true
+                }
+            }
+            guard !pendingReadBuffer.isEmpty else { return nil }
+            let take = min(oneSecondSamples, pendingReadBuffer.count)
+            let slice = Array(pendingReadBuffer.prefix(take))
+            pendingReadBuffer.removeFirst(take)
+            return slice
+        }
+
         func nextJob() async -> FlashChunkJob? {
-            while !reachedEOF || !overflowSamples.isEmpty {
+            while !reachedEOF || !pendingReadBuffer.isEmpty || !overflowSamples.isEmpty {
                 var buffer: [Float] = []
                 buffer.reserveCapacity(maxSliceSeconds * oneSecondSamples)
                 if !overflowSamples.isEmpty {
@@ -383,18 +412,11 @@ final class QwenASREngine: @unchecked Sendable {
                 var hitDeepSilence = false
 
                 while buffer.count < maxSliceSeconds * oneSecondSamples {
-                    if reachedEOF { break }
-                    let frame = await Task.detached(priority: .userInitiated) {
-                        self.reader.nextWindow(maxSamples: self.oneSecondSamples)
-                    }.value
-
-                    guard let frame, !frame.isEmpty else {
-                        reachedEOF = true
+                    guard let frame = await nextOneSecondFrame(), !frame.isEmpty else {
                         break
                     }
 
                     buffer.append(contentsOf: frame)
-                    totalSamplesRead += frame.count
 
                     if buffer.count >= minSliceSeconds * oneSecondSamples {
                         let frameRMS = QwenASREngine.rms(frame)
@@ -412,7 +434,7 @@ final class QwenASREngine: @unchecked Sendable {
                 guard !buffer.isEmpty else { return nil }
 
                 let currentSlice: [Float]
-                if !hitDeepSilence, !reachedEOF,
+                if !hitDeepSilence, (!reachedEOF || !pendingReadBuffer.isEmpty),
                    let splitAt = quietestSplitSamples,
                    splitAt >= minSliceSeconds * oneSecondSamples,
                    splitAt < buffer.count {
@@ -442,6 +464,38 @@ final class QwenASREngine: @unchecked Sendable {
         }
     }
 
+    private actor PoolMetrics {
+        var rateLimit429Count = 0
+        var retryCount = 0
+        var endpointSuccesses: [String: Int] = [:]
+
+        func recordSuccess(label: String) {
+            endpointSuccesses[label, default: 0] += 1
+        }
+
+        func recordFailure(statusCode: Int, willRetry: Bool) {
+            if statusCode == 429 {
+                rateLimit429Count += 1
+            }
+            if willRetry {
+                retryCount += 1
+            }
+        }
+
+        func snapshot(sliceCount: Int) -> FlashRunMetrics {
+            let summary = endpointSuccesses
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key):\($0.value)" }
+                .joined(separator: ", ")
+            return FlashRunMetrics(
+                sliceCount: sliceCount,
+                rateLimit429Count: rateLimit429Count,
+                retryCount: retryCount,
+                endpointSummary: summary
+            )
+        }
+    }
+
     private func transcribeFlashConcurrent(
         audioURL: URL,
         languageCode: String,
@@ -451,7 +505,7 @@ final class QwenASREngine: @unchecked Sendable {
         concurrencyPerKey: Int,
         expectedDuration: TimeInterval,
         onProgress: (@MainActor (Double) -> Void)?
-    ) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?) {
+    ) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?, metrics: FlashRunMetrics) {
         guard let reader = TinyASRBridge.PCMWindowReader(url: audioURL) else {
             throw NSError(domain: "QwenASR", code: -2,
                           userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
@@ -460,6 +514,7 @@ final class QwenASREngine: @unchecked Sendable {
         let workerCount = min(max(credentials.count * concurrencyPerKey, 6), 32)
         let pool = EndpointPool(credentials: credentials, initialLimit: workerCount)
         let feeder = SliceFeeder(reader: reader)
+        let metrics = PoolMetrics()
         let engine = self
 
         let chunkResults: [FlashChunkResult] = try await withThrowingTaskGroup(of: [FlashChunkResult].self) { group in
@@ -472,6 +527,7 @@ final class QwenASREngine: @unchecked Sendable {
                             wavData: job.wavData,
                             languageCode: languageCode,
                             pool: pool,
+                            metrics: metrics,
                             model: model,
                             enableITN: enableITN
                         )
@@ -507,6 +563,16 @@ final class QwenASREngine: @unchecked Sendable {
                           userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
         }
 
+        let runMetrics = await metrics.snapshot(sliceCount: chunkResults.count)
+        if runMetrics.rateLimit429Count > 0 {
+            AppLogger.log(
+                .warning,
+                category: .network,
+                "千问并发转写触发 \(runMetrics.rateLimit429Count) 次 429 限流（重试 \(runMetrics.retryCount) 次）",
+                detail: "切片 \(runMetrics.sliceCount) 个 · 节点：\(runMetrics.endpointSummary)"
+            )
+        }
+
         var segments: [TranscriptSegment] = []
         var detectedLang: String?
         for item in chunkResults.sorted(by: { $0.index < $1.index }) {
@@ -517,15 +583,16 @@ final class QwenASREngine: @unchecked Sendable {
         }
 
         if segments.isEmpty {
-            return ([TranscriptSegment(startTime: 0, endTime: finalStats.totalDuration, text: "（未识别到语音）")], detectedLang)
+            return ([TranscriptSegment(startTime: 0, endTime: finalStats.totalDuration, text: "（未识别到语音）")], detectedLang, runMetrics)
         }
-        return (segments, detectedLang)
+        return (segments, detectedLang, runMetrics)
     }
 
     private func callMultimodalASRWithFailover(
         wavData: Data,
         languageCode: String,
         pool: EndpointPool,
+        metrics: PoolMetrics,
         model: String,
         enableITN: Bool
     ) async throws -> (text: String, detectedLanguage: String?) {
@@ -545,11 +612,14 @@ final class QwenASREngine: @unchecked Sendable {
                     enableITN: enableITN
                 )
                 await pool.releaseSuccess(index: slot.index)
+                await metrics.recordSuccess(label: slot.credential.label)
                 return res
             } catch {
                 let nsErr = error as NSError
                 let retryAfter = nsErr.userInfo["RetryAfterSeconds"] as? TimeInterval
                 await pool.releaseFailure(index: slot.index, statusCode: nsErr.code, retryAfter: retryAfter)
+                let willRetry = nsErr.code != 400 && attempt < maxAttempts - 1
+                await metrics.recordFailure(statusCode: nsErr.code, willRetry: willRetry)
                 lastError = error
                 // 400 参数错误直接抛出，不盲目重试
                 if nsErr.code == 400 {

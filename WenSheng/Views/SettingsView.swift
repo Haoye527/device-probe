@@ -36,7 +36,10 @@ struct VoiceToTextSettingsView: View {
                                 .foregroundStyle(qwenEndpointCount > 0 ? AppTheme.accent : AppTheme.danger)
                         }
                     }
-                    Toggle("极速切片并发（约 1 分钟出稿）", isOn: $queueManager.qwenFastConcurrentMode)
+                    Toggle("极速切片并发（≤20 分钟秒出稿）", isOn: $queueManager.qwenFastConcurrentMode)
+                    if queueManager.qwenFastConcurrentMode {
+                        Toggle("超长录音（>20 分钟）自动改用 Filetrans", isOn: $queueManager.qwenLongAudioAutoFiletrans)
+                    }
                 } else if queueManager.engineType == .tinyASR {
                     Toggle("高精度搜索（Beam = 8）", isOn: $queueManager.highAccuracyBeam)
                 }
@@ -283,30 +286,42 @@ struct QwenASRSettingsView: View {
                         onCredentialsChanged()
                     }
 
-                HStack {
-                    Group {
-                        if showPlain {
-                            TextField("DashScope API Key", text: $apiKey)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        } else {
-                            SecureField("DashScope API Key", text: $apiKey)
-                        }
-                    }
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .onChange(of: apiKey) { _, val in
-                        QwenASREngine.saveAPIKey(val)
-                        onCredentialsChanged()
-                    }
-
-                    Button {
-                        showPlain.toggle()
-                    } label: {
-                        Image(systemName: showPlain ? "eye.slash" : "eye")
+                VStack(alignment: .leading, spacing: 6) {
+                    let hasPrimaryKey = !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    HStack {
+                        Text("主节点 Key（可留空）")
+                            .font(.caption)
                             .foregroundStyle(.secondary)
+                        Spacer()
+                        Text(hasPrimaryKey ? "已填" : "未填 · 使用下方节点池")
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(hasPrimaryKey ? AppTheme.accent : Color.secondary)
                     }
-                    .buttonStyle(.borderless)
+                    HStack {
+                        Group {
+                            if showPlain {
+                                TextField("输入主节点 DashScope API Key（可选）", text: $apiKey)
+                                    .textInputAutocapitalization(.never)
+                                    .autocorrectionDisabled()
+                            } else {
+                                SecureField("输入主节点 DashScope API Key（可选）", text: $apiKey)
+                            }
+                        }
+                        .foregroundStyle(.primary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .onChange(of: apiKey) { _, val in
+                            QwenASREngine.saveAPIKey(val)
+                            onCredentialsChanged()
+                        }
+
+                        Button {
+                            showPlain.toggle()
+                        } label: {
+                            Image(systemName: showPlain ? "eye.slash" : "eye")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                    }
                 }
             }
 
@@ -393,6 +408,10 @@ struct QwenASRSettingsView: View {
 
             Section {
                 Toggle("极速切片并发（30-45s 静音边界切分）", isOn: $queueManager.qwenFastConcurrentMode)
+
+                if queueManager.qwenFastConcurrentMode {
+                    Toggle("超长录音（>20 分钟）自动改用 Filetrans", isOn: $queueManager.qwenLongAudioAutoFiletrans)
+                }
 
                 Picker("单 Key 并发路数", selection: $queueManager.qwenConcurrencyPerKey) {
                     Text("6 路（稳健）").tag(6)

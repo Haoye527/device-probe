@@ -106,7 +106,7 @@ struct MainTabView: View {
                         }
                     }
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 62)
+                    .padding(.bottom, queueManager.isDetailViewPresented ? 10 : 62)
                 }
             }
 
@@ -230,6 +230,12 @@ struct MiniTranscriptionBar: View {
                             .padding(.vertical, 1)
                             .background(Color.secondary.opacity(0.2), in: Capsule())
                     }
+                    if !queueManager.activeStageLabel.isEmpty && queueManager.missingModel == nil {
+                        Text(queueManager.activeStageLabel)
+                            .font(.caption2.weight(.medium))
+                            .foregroundStyle(AppTheme.accent)
+                            .lineLimit(1)
+                    }
                 }
                 if let missing = queueManager.missingModel {
                     Text("缺少 \(missing.title)")
@@ -267,10 +273,21 @@ struct MiniTranscriptionBar: View {
                 Text("\(Int(queueManager.progress * 100))%")
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(.secondary)
+
+                Button {
+                    queueManager.cancelCurrentTranscription(modelManager: modelManager)
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("取消当前转写")
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
+        .background(AppTheme.cardSurface.opacity(0.94), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -331,6 +348,7 @@ struct TranscriptionFailureBannerView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
+        .background(AppTheme.cardSurface.opacity(0.95), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)

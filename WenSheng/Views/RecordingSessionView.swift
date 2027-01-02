@@ -376,6 +376,14 @@ struct RecordingSessionView: View {
                             Label(eng.rawValue, systemImage: queueManager.engineType == eng ? "checkmark" : "waveform")
                         }
                     }
+                    if let onOpenDrawer {
+                        Divider()
+                        Button {
+                            onOpenDrawer()
+                        } label: {
+                            Label("引擎参数与设置中心", systemImage: "gearshape")
+                        }
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Text(queueManager.engineType.shortTitle)

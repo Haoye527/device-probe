@@ -12,6 +12,7 @@ struct SideDrawerView: View {
     @EnvironmentObject private var aiService: AIService
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
     @EnvironmentObject private var backupService: BackupService
+    @ObservedObject private var logger = AppLogger.shared
 
     let activeRecordings: [RecordingItem]
     let deletedCount: Int
@@ -354,7 +355,7 @@ struct SideDrawerView: View {
                         iconColor: AppTheme.accent,
                         title: "每日自动备份（文件 / iCloud）",
                         trailingText: backupService.autoDailyBackupEnabled
-                            ? backupService.contentMode.rawValue
+                            ? "\(backupService.hasCustomFolder ? "iCloud/外部" : "本地文件") · \(backupService.contentMode.rawValue)"
                             : "已关闭"
                     )
                 }
@@ -451,6 +452,41 @@ struct SideDrawerView: View {
                                 .padding(.vertical, 2)
                                 .background(AppTheme.danger.opacity(0.12), in: Capsule())
                                 .foregroundStyle(AppTheme.danger)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 13)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Divider().padding(.leading, 50)
+
+                let issueCount = logger.entries.filter { $0.level != .info }.count
+                NavigationLink(destination: LogAnalysisView()) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "doc.text.magnifyingglass")
+                            .font(.body)
+                            .foregroundStyle(AppTheme.accent)
+                            .frame(width: 24)
+                        Text("日志分析与耗时诊断")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if issueCount > 0 {
+                            Text("\(issueCount) 异常")
+                                .font(.caption2.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(AppTheme.danger.opacity(0.12), in: Capsule())
+                                .foregroundStyle(AppTheme.danger)
+                        } else if !logger.telemetryRecords.isEmpty {
+                            Text("\(logger.telemetryRecords.count) 次转写")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
                         }
                         Image(systemName: "chevron.right")
                             .font(.caption2)

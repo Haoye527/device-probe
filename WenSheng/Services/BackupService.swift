@@ -282,10 +282,12 @@ final class BackupService: ObservableObject {
             lastBackupDayKey = dayKeyString(for: now)
             lastBackupTime = now
             lastBackupStatus = "\(Self.fullTimeFormatter.string(from: now)) · \(outcome.report.summaryText)"
+            AppLogger.log(.info, category: .backup, outcome.report.summaryText, detail: isAutomatic ? "每日自动备份" : "手动触发备份")
             return outcome.report
         } catch {
             let prefix = isAutomatic ? "自动备份失败" : "备份失败"
             lastBackupStatus = "\(prefix)：\(error.localizedDescription)"
+            AppLogger.log(.error, category: .backup, prefix, detail: error.localizedDescription)
             return BackupRunReport(
                 textCount: 0,
                 audioCount: 0,

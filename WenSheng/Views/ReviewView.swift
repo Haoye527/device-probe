@@ -193,6 +193,7 @@ struct ReviewView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(isGenerating || totalDaySources == 0)
+                .opacity((isGenerating || totalDaySources == 0) ? 0.38 : 1.0)
                 .accessibilityLabel("生成或刷新回顾")
 
                 Button {
@@ -207,6 +208,7 @@ struct ReviewView: View {
                 }
                 .buttonStyle(.plain)
                 .disabled(currentReview == nil && dayNotes.isEmpty)
+                .opacity((currentReview == nil && dayNotes.isEmpty) ? 0.38 : 1.0)
                 .accessibilityLabel("复制当日回顾")
 
                 Menu {

@@ -102,6 +102,7 @@ struct RecordingDetailView: View {
             .toolbar(.hidden, for: .tabBar)
             .toolbar { detailToolbar }
             .onAppear {
+                queueManager.isDetailViewPresented = true
                 if audioExists, recording.isAudioCleaned {
                     recording.isAudioCleaned = false
                 }
@@ -148,6 +149,7 @@ struct RecordingDetailView: View {
                 activeSegmentID = newID
             }
             .onDisappear {
+                queueManager.isDetailViewPresented = false
                 analysisTask?.cancel()
                 player.stop()
             }
