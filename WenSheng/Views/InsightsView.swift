@@ -229,34 +229,10 @@ struct InsightsView: View {
                     ProgressView("正在思考...")
                         .controlSize(.small)
                 } else if msg.role == .assistant {
-                    MarkdownBlockView(source: msg.content)
                     if !citations.isEmpty {
-                        ScrollView(.horizontal, showsIndicators: false) {
-                            HStack(spacing: 6) {
-                                ForEach(citations) { citation in
-                                    NavigationLink(
-                                        destination: RecordingDetailView(
-                                            recording: citation.recording,
-                                            initialSeekTime: citation.seekTime
-                                        )
-                                    ) {
-                                        HStack(spacing: 4) {
-                                            Image(systemName: "arrow.up.right.circle.fill")
-                                                .font(.caption2)
-                                            Text(citation.label)
-                                                .font(.caption2.weight(.medium))
-                                                .lineLimit(1)
-                                        }
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                                        .foregroundStyle(Color.accentColor)
-                                    }
-                                    .buttonStyle(.plain)
-                                }
-                            }
-                        }
+                        citationStrip(citations)
                     }
+                    MarkdownBlockView(source: cleanedDisplayContent(msg.content, hasExtractedCitations: !citations.isEmpty))
                 } else {
                     Text(msg.content)
                         .font(.body)
@@ -269,6 +245,44 @@ struct InsightsView: View {
             )
             if msg.role == .assistant { Spacer(minLength: 16) }
         }
+    }
+
+    @ViewBuilder
+    private func citationStrip(_ citations: [InsightCitation]) -> some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(citations) { citation in
+                    NavigationLink(
+                        destination: RecordingDetailView(
+                            recording: citation.recording,
+                            initialSeekTime: citation.seekTime
+                        )
+                    ) {
+                        HStack(spacing: 4) {
+                            Image(systemName: "arrow.up.right.circle.fill")
+                                .font(.caption2)
+                            Text(citation.label)
+                                .font(.caption2.weight(.medium))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    private func cleanedDisplayContent(_ content: String, hasExtractedCitations: Bool) -> String {
+        guard hasExtractedCitations,
+              let regex = try? NSRegularExpression(pattern: "\\s*【[^】]+\\s+00:00】") else {
+            return content
+        }
+        let range = NSRange(location: 0, length: (content as NSString).length)
+        return regex.stringByReplacingMatches(in: content, range: range, withTemplate: "")
     }
 
     /// 从回答文本的 `【标题 mm:ss】` / `【标题 HH:mm:ss】` 中解析并匹配本机录音与跳转时刻。

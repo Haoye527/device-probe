@@ -144,10 +144,42 @@ struct RecordingStatsCard: View {
                 case .day:
                     dailySection
                 }
+
+                transcriptionTimingSummary
             }
         }
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var transcriptionTimingSummary: some View {
+        let timedItems = recordings.filter { $0.transcriptionDurationSeconds > 0 }
+        if !timedItems.isEmpty {
+            let audioSum = timedItems.reduce(0.0) { $0 + $1.duration }
+            let costSum = timedItems.reduce(0.0) { $0 + $1.transcriptionDurationSeconds }
+            let speed = costSum > 0.1 ? audioSum / costSum : 0
+            HStack(spacing: 6) {
+                Image(systemName: "bolt.horizontal.circle.fill")
+                    .font(.caption)
+                    .foregroundStyle(Color.accentColor)
+                Text("转写耗时：\(timedItems.count) 条共耗时 \(formatTime(costSum))")
+                    .font(.system(size: 11, weight: .medium).monospacedDigit())
+                    .foregroundStyle(.primary)
+                Spacer(minLength: 4)
+                if speed >= 1 {
+                    Text(String(format: "%.1fx 倍速", speed))
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.accentColor.opacity(0.12), in: Capsule())
+                        .foregroundStyle(Color.accentColor)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        }
     }
 
     // MARK: - 一年统计（52周 × 7天热力图）
@@ -305,10 +337,10 @@ struct RecordingStatsCard: View {
             }
 
             LazyVGrid(columns: columns, spacing: 5) {
-                ForEach(0..<firstWeekday, id: \.self) { _ in
+                ForEach((0..<firstWeekday).map { "pad_\($0)" }, id: \.self) { _ in
                     Color.clear.frame(height: 22)
                 }
-                ForEach(1...dayCount, id: \.self) { day in
+                ForEach((1...dayCount).map { $0 }, id: \.self) { day in
                     let bucket = dayMap[day] ?? DayBucket()
                     let lvl = level(count: bucket.count, duration: bucket.duration, maxScore: maxScore)
                     let isSelected = selectedMonthDay == day
@@ -325,6 +357,7 @@ struct RecordingStatsCard: View {
                         RoundedRectangle(cornerRadius: 5, style: .continuous)
                             .stroke(Color.primary.opacity(isSelected ? 0.8 : 0.05), lineWidth: isSelected ? 1.4 : 0.5)
                     )
+                    .id("day_\(day)")
                     .onTapGesture {
                         selectedMonthDay = (selectedMonthDay == day) ? nil : day
                     }
@@ -333,7 +366,7 @@ struct RecordingStatsCard: View {
 
             // 12个月总览条，可点选切换月份
             VStack(alignment: .leading, spacing: 4) {
-                Text("\(yearNum) 年各月分布（点按切换月份）")
+                Text("\(String(yearNum)) 年各月分布（点按切换月份）")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
                 HStack(spacing: 4) {

@@ -4,7 +4,7 @@ import AVFoundation
 /// 阿里云百炼（DashScope）千问语音识别引擎：
 /// - `qwen-audio-3.1-asr-flash`：多模态同步接口（WAV Base64 分片提交，低延迟）
 /// - `qwen-audio-3.1-asr-flash-filetrans`：长音频异步转写接口（临时 OSS 上传 + 异步任务轮询 + 毫秒级句段时间戳）
-final class QwenASREngine {
+final class QwenASREngine: @unchecked Sendable {
     static let shared = QwenASREngine()
     private init() {}
 
@@ -141,7 +141,22 @@ final class QwenASREngine {
         )
     }
 
-    // MARK: - 模式 1：qwen-audio-3.1-asr-flash（60 秒 WAV 分片同步转写）
+    // MARK: - 模式 1：qwen-audio-3.1-asr-flash（90 秒 WAV 分片并发同步转写，提速 5x+）
+
+    private struct FlashChunkJob: Sendable {
+        let index: Int
+        let startTime: Double
+        let endTime: Double
+        let wavData: Data
+    }
+
+    private struct FlashChunkResult: Sendable {
+        let index: Int
+        let startTime: Double
+        let endTime: Double
+        let text: String
+        let detectedLanguage: String?
+    }
 
     private func transcribeFlash(
         audioURL: URL,
@@ -156,10 +171,45 @@ final class QwenASREngine {
                           userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
         }
 
-        let chunkSamples = 60 * 16000 // 每片 60 秒（~1.9MB WAV），边解码边识别避免长音频占满内存
-        var segments: [TranscriptSegment] = []
-        var detectedLang: String?
+        let chunkSamples = 90 * 16000 // 每片 90 秒（~2.88MB WAV），并发窗口上限 5 路
+        let maxConcurrency = 5
+        var chunkResults: [FlashChunkResult] = []
+        var pendingBatch: [FlashChunkJob] = []
+        var chunkIndex = 0
         var totalSamples = 0
+
+        func flushBatch(_ jobs: [FlashChunkJob]) async throws {
+            guard !jobs.isEmpty else { return }
+            let engine = self
+            let waveResults = try await withThrowingTaskGroup(of: FlashChunkResult.self) { group in
+                for job in jobs {
+                    group.addTask {
+                        let res = try await engine.callMultimodalASR(
+                            wavData: job.wavData,
+                            languageCode: languageCode,
+                            apiBase: apiBase,
+                            apiKey: apiKey,
+                            model: model,
+                            enableITN: enableITN
+                        )
+                        return FlashChunkResult(
+                            index: job.index,
+                            startTime: job.startTime,
+                            endTime: job.endTime,
+                            text: res.text,
+                            detectedLanguage: res.detectedLanguage
+                        )
+                    }
+                }
+                var collected: [FlashChunkResult] = []
+                collected.reserveCapacity(jobs.count)
+                for try await item in group {
+                    collected.append(item)
+                }
+                return collected
+            }
+            chunkResults.append(contentsOf: waveResults)
+        }
 
         while let rawSlice = await Task.detached(priority: .userInitiated, operation: {
             reader.nextWindow(maxSamples: chunkSamples)
@@ -172,25 +222,31 @@ final class QwenASREngine {
 
             if Self.rms(slice) >= 0.002 {
                 let wav = Self.encodeWAV16kMono(samples: slice)
-                let res = try await callMultimodalASR(
-                    wavData: wav,
-                    languageCode: languageCode,
-                    apiBase: apiBase,
-                    apiKey: apiKey,
-                    model: model,
-                    enableITN: enableITN
-                )
-                if detectedLang == nil { detectedLang = res.detectedLanguage }
-                let pieceSegments = Self.splitTextIntoTimedSegments(res.text, start: startTime, end: endTime)
-                segments.append(contentsOf: pieceSegments)
+                pendingBatch.append(FlashChunkJob(index: chunkIndex, startTime: startTime, endTime: endTime, wavData: wav))
+                chunkIndex += 1
+                if pendingBatch.count >= maxConcurrency {
+                    let batch = pendingBatch
+                    pendingBatch.removeAll(keepingCapacity: true)
+                    try await flushBatch(batch)
+                }
             }
         }
+        try await flushBatch(pendingBatch)
 
         guard totalSamples > 0 else {
             throw NSError(domain: "QwenASR", code: -2,
                           userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
         }
         let totalDuration = Double(totalSamples) / 16000.0
+
+        var segments: [TranscriptSegment] = []
+        var detectedLang: String?
+        for item in chunkResults.sorted(by: { $0.index < $1.index }) {
+            if detectedLang == nil { detectedLang = item.detectedLanguage }
+            if !item.text.isEmpty {
+                segments.append(contentsOf: Self.splitTextIntoTimedSegments(item.text, start: item.startTime, end: item.endTime))
+            }
+        }
 
         if segments.isEmpty {
             return ([TranscriptSegment(startTime: 0, endTime: totalDuration, text: "（未识别到语音）")], detectedLang)

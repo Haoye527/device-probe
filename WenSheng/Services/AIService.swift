@@ -226,7 +226,7 @@ final class AIService: ObservableObject {
         context: String,
         onDelta: @MainActor @escaping (String) -> Void
     ) async throws -> String {
-        let system = "你是用户的个人记忆库助手「闻声 AI」。请基于提供的历史录音记录回答问题，并在结论后使用【录音标题 mm:ss】格式标注引用来源（例如：【01月02日 13:38 录音 00:15】）。"
+        let system = "你是用户的个人记忆库助手「闻声 AI」。请基于提供的历史录音记录回答问题；若上下文中有具体时间点（如 [01:25] 或 16:22），仅在结论末尾附上 1 次对应的【录音标题 mm:ss】引用，避免每行重复标注 00:00。"
         var historyText = ""
         if !history.isEmpty {
             let recent = history.suffix(6).map { "\($0.role == "user" ? "用户" : "助手")：\($0.content)" }.joined(separator: "\n")

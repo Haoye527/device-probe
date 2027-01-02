@@ -47,7 +47,7 @@ final class TranscriptionQueueManager: ObservableObject {
 
     init() {
         let savedEngine = UserDefaults.standard.string(forKey: "asr_engine_type") ?? ASREngineType.tinyASR.rawValue
-        self.engineType = ASREngineType(rawValue: savedEngine) ?? .tinyASR
+        self.engineType = ASREngineType.fromStored(savedEngine)
         if UserDefaults.standard.object(forKey: "asr_high_accuracy_beam") == nil {
             self.highAccuracyBeam = true
         } else {
@@ -228,11 +228,15 @@ final class TranscriptionQueueManager: ObservableObject {
             }
             self.progress = 0.35
 
+            let startWallTime = Date()
+            var usedEngineName = engineType.shortTitle
+
             do {
                 let result: (segments: [TranscriptSegment], detectedLanguage: String?)
                 if !item.activeQwenTaskID.isEmpty {
                     // 断点续轮询上次未完成的千问长音频任务
                     let resumeBase = item.activeQwenBaseURL.isEmpty ? qwenBaseURL : item.activeQwenBaseURL
+                    usedEngineName = "千问长音频"
                     result = try await QwenASREngine.shared.resumeFiletransTask(
                         taskID: item.activeQwenTaskID,
                         baseURL: resumeBase,
@@ -244,6 +248,7 @@ final class TranscriptionQueueManager: ObservableObject {
                 } else {
                     switch engineType {
                     case .tinyASR:
+                        usedEngineName = "TinyASR 离线"
                         result = try await TinyASRBridge.shared.transcribe(
                             audioURL: url,
                             languageCode: item.languageCode,
@@ -251,42 +256,49 @@ final class TranscriptionQueueManager: ObservableObject {
                             highAccuracyBeam: highAccuracyBeam
                         )
                     case .appleSpeech:
+                        usedEngineName = "苹果系统"
                         result = try await AppleSpeechEngine.shared.transcribe(
                             audioURL: url,
                             languageCode: item.languageCode
                         )
-                    case .qwenASRFlash:
-                        result = try await QwenASREngine.shared.transcribe(
-                            audioURL: url,
-                            languageCode: item.languageCode,
-                            useFiletrans: false,
-                            baseURL: qwenBaseURL,
-                            apiKey: QwenASREngine.readAPIKey(),
-                            model: qwenFlashModel,
-                            enableITN: qwenEnableITN
-                        )
-                    case .qwenASRFiletrans:
-                        let baseAtSubmit = qwenBaseURL
-                        let modelAtSubmit = qwenFiletransModel
-                        result = try await QwenASREngine.shared.transcribe(
-                            audioURL: url,
-                            languageCode: item.languageCode,
-                            useFiletrans: true,
-                            baseURL: baseAtSubmit,
-                            apiKey: QwenASREngine.readAPIKey(),
-                            model: modelAtSubmit,
-                            enableITN: qwenEnableITN,
-                            enableDiarization: qwenEnableDiarization,
-                            onTaskIDCreated: { taskID in
-                                item.activeQwenTaskID = taskID
-                                item.activeQwenBaseURL = baseAtSubmit
-                                item.activeQwenModel = modelAtSubmit
-                                try? item.modelContext?.save()
-                            }
-                        )
-                        item.activeQwenTaskID = ""
-                        item.activeQwenBaseURL = ""
-                        item.activeQwenModel = ""
+                    case .qwenASR:
+                        // 根据录音时长自动优选：> 3 分钟走 Filetrans 云端长音频一次异步识别；<= 3 分钟走 Flash 快速直出
+                        let preferFiletrans = item.duration > 180
+                        if preferFiletrans {
+                            usedEngineName = "千问长音频"
+                            let baseAtSubmit = qwenBaseURL
+                            let modelAtSubmit = qwenFiletransModel
+                            result = try await QwenASREngine.shared.transcribe(
+                                audioURL: url,
+                                languageCode: item.languageCode,
+                                useFiletrans: true,
+                                baseURL: baseAtSubmit,
+                                apiKey: QwenASREngine.readAPIKey(),
+                                model: modelAtSubmit,
+                                enableITN: qwenEnableITN,
+                                enableDiarization: qwenEnableDiarization,
+                                onTaskIDCreated: { taskID in
+                                    item.activeQwenTaskID = taskID
+                                    item.activeQwenBaseURL = baseAtSubmit
+                                    item.activeQwenModel = modelAtSubmit
+                                    try? item.modelContext?.save()
+                                }
+                            )
+                            item.activeQwenTaskID = ""
+                            item.activeQwenBaseURL = ""
+                            item.activeQwenModel = ""
+                        } else {
+                            usedEngineName = "千问 Flash"
+                            result = try await QwenASREngine.shared.transcribe(
+                                audioURL: url,
+                                languageCode: item.languageCode,
+                                useFiletrans: false,
+                                baseURL: qwenBaseURL,
+                                apiKey: QwenASREngine.readAPIKey(),
+                                model: qwenFlashModel,
+                                enableITN: qwenEnableITN
+                            )
+                        }
                     }
                 }
 
@@ -306,6 +318,8 @@ final class TranscriptionQueueManager: ObservableObject {
                    let m4aURL = await AudioRecorderService.compressCAFToM4A(at: url) {
                     item.audioFileName = m4aURL.lastPathComponent
                 }
+                item.transcriptionDurationSeconds = max(Date().timeIntervalSince(startWallTime), 0.1)
+                item.transcriptionEngineName = usedEngineName
                 self.progress = 0.95
             } catch {
                 // 非网络超时类的任务级终态失败才清除断点 taskID

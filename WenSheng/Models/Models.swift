@@ -3,11 +3,29 @@ import SwiftData
 
 enum ASREngineType: String, CaseIterable, Codable, Identifiable {
     case tinyASR = "TinyASR 离线引擎"
-    case appleSpeech = "苹果系统引擎（中文高精度）"
-    case qwenASRFlash = "千问 Flash（qwen-audio-3.1-asr-flash）"
-    case qwenASRFiletrans = "千问长音频（qwen-audio-3.1-asr-flash-filetrans）"
+    case appleSpeech = "苹果系统引擎"
+    case qwenASR = "千问云端 ASR（按时长优选）"
 
     var id: String { rawValue }
+
+    var shortTitle: String {
+        switch self {
+        case .tinyASR: return "端侧离线"
+        case .appleSpeech: return "苹果系统"
+        case .qwenASR: return "千问云端"
+        }
+    }
+
+    static func fromStored(_ raw: String) -> ASREngineType {
+        if let exact = ASREngineType(rawValue: raw) { return exact }
+        if raw.contains("千问") || raw.lowercased().contains("qwen") {
+            return .qwenASR
+        }
+        if raw.contains("苹果") {
+            return .appleSpeech
+        }
+        return .tinyASR
+    }
 }
 
 enum AIProviderType: String, CaseIterable, Codable, Identifiable {
@@ -281,6 +299,8 @@ final class RecordingItem {
     var activeQwenTaskID: String = ""
     var activeQwenBaseURL: String = ""
     var activeQwenModel: String = ""
+    var transcriptionDurationSeconds: Double = 0
+    var transcriptionEngineName: String = ""
     var waveformSamples: [Float]
 
     @Relationship(deleteRule: .cascade) var segments: [TranscriptSegment]

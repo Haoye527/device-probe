@@ -411,6 +411,10 @@ struct RecordingRowCard: View {
                 }
                 Text("·")
                 Text(item.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: item.languageCode))
+                if item.transcriptionDurationSeconds > 0 {
+                    Text("·")
+                    Text("转写 \(formatTime(item.transcriptionDurationSeconds))")
+                }
                 if !item.bookmarks.isEmpty {
                     Label("\(item.bookmarks.count)", systemImage: "bookmark.fill")
                         .foregroundStyle(.orange)

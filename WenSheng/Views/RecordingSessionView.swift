@@ -42,13 +42,27 @@ struct RecordingSessionView: View {
                         .buttonStyle(.plain)
                         .disabled(isFinishing)
                     } else {
-                        Text(queueManager.engineType == .tinyASR ? "端侧离线" : "云端 / 系统")
+                        Menu {
+                            ForEach(ASREngineType.allCases) { eng in
+                                Button {
+                                    queueManager.engineType = eng
+                                } label: {
+                                    Label(eng.rawValue, systemImage: queueManager.engineType == eng ? "checkmark" : "waveform")
+                                }
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Text(queueManager.engineType.shortTitle)
+                                Image(systemName: "chevron.up.chevron.down")
+                                    .font(.caption2)
+                            }
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
                             .padding(.horizontal, 10)
                             .frame(height: 30)
                             .background(Color(.secondarySystemGroupedBackground), in: Capsule())
                             .overlay(Capsule().stroke(Color.primary.opacity(0.08), lineWidth: 0.8))
+                        }
                     }
                 }
 
@@ -152,7 +166,7 @@ struct RecordingSessionView: View {
                 .frame(height: 54)
                 .padding(.horizontal)
 
-                // 实时转写预览卡片
+                // 实时转写预览卡片（待机时保持紧凑高度，录制中再自适应占满剩余区域）
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
                         Text(recorder.isRecording ? "端侧实时预览" : "识别语种与实时预览")
@@ -184,53 +198,55 @@ struct RecordingSessionView: View {
                         }
                     }
 
-                    ScrollViewReader { proxy in
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 10) {
-                                if !recorder.isRecording {
-                                    VStack(alignment: .leading, spacing: 8) {
-                                        Text("按下「开始录音」即可边录边出字，支持途中标记重点、暂停续录，录完自动保存并进入列表。")
-                                            .font(.subheadline)
+                    if recorder.isRecording {
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 10) {
+                                    if live.segments.isEmpty && live.partialSegment == nil {
+                                        Text(live.statusText.isEmpty ? "正在聆听…" : live.statusText)
+                                            .font(.body)
                                             .foregroundStyle(.secondary)
-                                        Text("当前转写引擎：\(queueManager.engineType.rawValue)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                    } else {
+                                        ForEach(live.segments) { seg in
+                                            liveRow(time: seg.startTime, text: seg.text, isPartial: false)
+                                        }
+                                        if let partial = live.partialSegment {
+                                            liveRow(time: partial.startTime, text: partial.text, isPartial: true)
+                                        }
                                     }
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                                } else if live.segments.isEmpty && live.partialSegment == nil {
-                                    Text(live.statusText.isEmpty ? "正在聆听…" : live.statusText)
-                                        .font(.body)
-                                        .foregroundStyle(.secondary)
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                } else {
-                                    ForEach(live.segments) { seg in
-                                        liveRow(time: seg.startTime, text: seg.text, isPartial: false)
-                                    }
-                                    if let partial = live.partialSegment {
-                                        liveRow(time: partial.startTime, text: partial.text, isPartial: true)
-                                    }
+                                    Color.clear
+                                        .frame(height: 1)
+                                        .id("live_bottom")
                                 }
-                                Color.clear
-                                    .frame(height: 1)
-                                    .id("live_bottom")
+                                .padding(.vertical, 2)
                             }
-                            .padding(.vertical, 2)
-                        }
-                        .onChange(of: live.segments) { _, _ in
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                proxy.scrollTo("live_bottom", anchor: .bottom)
+                            .onChange(of: live.segments) { _, _ in
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    proxy.scrollTo("live_bottom", anchor: .bottom)
+                                }
                             }
-                        }
-                        .onChange(of: live.partialSegment) { _, _ in
-                            withAnimation(.easeOut(duration: 0.15)) {
-                                proxy.scrollTo("live_bottom", anchor: .bottom)
+                            .onChange(of: live.partialSegment) { _, _ in
+                                withAnimation(.easeOut(duration: 0.15)) {
+                                    proxy.scrollTo("live_bottom", anchor: .bottom)
+                                }
                             }
                         }
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("点击下方红色按钮即可边录边出字，支持途中标记重点、暂停续录，录完自动保存。")
+                                .font(.subheadline)
+                                .foregroundStyle(.secondary)
+                            Text("当前引擎：\(queueManager.engineType.rawValue)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
                 .padding()
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .frame(maxWidth: .infinity, maxHeight: recorder.isRecording ? .infinity : nil)
                 .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16))
                 .padding(.horizontal)
                 .onChange(of: selectedLang) { _, newLang in
@@ -238,6 +254,10 @@ struct RecordingSessionView: View {
                         switchedLangMidRecording = true
                         live.start(languageCode: newLang, modelManager: modelManager)
                     }
+                }
+
+                if !recorder.isRecording {
+                    Spacer(minLength: 12)
                 }
 
                 if recorder.isRecording && !recorder.liveBookmarks.isEmpty {
@@ -419,6 +439,7 @@ struct RecordingSessionView: View {
                 item.segments = liveResult.segments.map {
                     TranscriptSegment(startTime: $0.startTime, endTime: $0.endTime, text: $0.text)
                 }
+                item.transcriptionEngineName = "TinyASR 实时"
                 item.refreshPreviewSnippet()
                 modelContext.insert(item)
                 try? modelContext.save()

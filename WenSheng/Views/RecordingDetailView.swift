@@ -25,7 +25,9 @@ struct RecordingDetailView: View {
     @State private var streamingMarkdown = ""
     @State private var analysisTask: Task<Void, Never>?
     @State private var aiError: String?
-    @State private var editingSegment: TranscriptSegment?
+    @State private var editingSegmentID: UUID?
+    @State private var inlineEditText = ""
+    @FocusState private var focusedSegmentID: UUID?
 
     @State private var showRenameAlert = false
     @State private var renameBuffer = ""
@@ -59,27 +61,6 @@ struct RecordingDetailView: View {
 
     var body: some View {
         detailContentWithLifecycle
-            .sheet(item: $editingSegment) { seg in
-                SegmentEditorSheet(
-                    segment: seg,
-                    createdAt: recording.createdAt,
-                    preferClockTime: preferClockTime,
-                    audioExists: audioExists,
-                    onPlaySegment: {
-                        if audioExists {
-                            player.play(from: seg.startTime)
-                        }
-                    },
-                    onSave: { newText in
-                        seg.text = newText
-                        recording.transcriptEdited = true
-                        recording.refreshPreviewSnippet()
-                        try? recording.modelContext?.save()
-                        editingSegment = nil
-                        rebuildExportCache()
-                    }
-                )
-            }
             .alert("重命名录音", isPresented: $showRenameAlert) {
                 TextField("输入标题", text: $renameBuffer)
                 Button("保存") {
@@ -410,14 +391,14 @@ struct RecordingDetailView: View {
         return cachedSegments[best].id
     }
 
-    // MARK: - 逐字稿时间线瀑布流（左侧时刻与声波逐段对齐右侧文字）
+    // MARK: - 逐字稿时间线瀑布流（左侧时刻与声波逐段对齐右侧文字，支持卡片内直接原位编辑）
 
     private var transcriptWaterfallView: some View {
         let totalDuration = max(player.duration > 0 ? player.duration : recording.duration, 0.01)
         let firstID = cachedSegments.first?.id
         let lastID = cachedSegments.last?.id
 
-        return VStack(spacing: 8) {
+        return VStack(spacing: 10) {
             if !cachedSegments.isEmpty {
                 transcriptActionBar
             }
@@ -443,24 +424,49 @@ struct RecordingDetailView: View {
                                     isFirst: seg.id == firstID,
                                     isLast: seg.id == lastID,
                                     isCurrent: seg.id == activeSegmentID,
+                                    isPlayed: audioExists && seg.endTime <= player.currentTime,
                                     isSearchMatch: matchedSegmentSet.contains(seg.id),
                                     hasBookmark: bookmarkedSegmentIDs.contains(seg.id),
+                                    isEditing: editingSegmentID == seg.id,
+                                    inlineEditText: $inlineEditText,
+                                    focusedSegmentID: $focusedSegmentID,
                                     onTapPlay: {
-                                        if audioExists {
+                                        if audioExists && editingSegmentID == nil {
                                             player.play(from: seg.startTime)
                                         }
                                     },
-                                    onTapEdit: {
-                                        editingSegment = seg
+                                    onStartEdit: {
+                                        inlineEditText = seg.text
+                                        editingSegmentID = seg.id
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                                            focusedSegmentID = seg.id
+                                        }
+                                    },
+                                    onSaveEdit: {
+                                        let cleaned = inlineEditText.trimmingCharacters(in: .whitespacesAndNewlines)
+                                        if !cleaned.isEmpty {
+                                            seg.text = cleaned
+                                            recording.transcriptEdited = true
+                                            recording.refreshPreviewSnippet()
+                                            try? recording.modelContext?.save()
+                                            rebuildExportCache()
+                                        }
+                                        focusedSegmentID = nil
+                                        editingSegmentID = nil
+                                    },
+                                    onCancelEdit: {
+                                        focusedSegmentID = nil
+                                        editingSegmentID = nil
                                     }
                                 )
                                 .id(seg.id)
                             }
                         }
                     }
-                    .padding(.top, 2)
+                    .padding(.top, 4)
                     .padding(.bottom, 16)
                 }
+                .scrollDismissesKeyboard(.interactively)
                 .onChange(of: activeSegmentID) { _, newID in
                     guard player.isPlaying, let newID else { return }
                     withAnimation(.easeInOut(duration: 0.25)) {
@@ -482,7 +488,11 @@ struct RecordingDetailView: View {
     private var transcriptActionBar: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Text("\(recording.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: recording.languageCode)) · \(String(cachedSegments.count))段")
+                let langLabel = recording.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: recording.languageCode)
+                let timingSuffix = recording.transcriptionDurationSeconds > 0
+                    ? " · 耗时 \(formatTime(recording.transcriptionDurationSeconds))"
+                    : ""
+                Text("\(langLabel) · \(String(cachedSegments.count))段\(timingSuffix)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -963,8 +973,8 @@ private struct CompactPlayerHeaderView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.red)
                         } else if preferClockTime {
-                            Text("已播 \(formatTime(displayTime)) / \(formatTime(effectiveDuration)) · \(player.skipSilence && !player.speechRanges.isEmpty ? "跳静音" : "完整")")
-                                .font(.caption2)
+                            Text("已播 \(formatTime(displayTime)) / \(formatTime(effectiveDuration))")
+                                .font(.caption2.monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
                         } else {
@@ -1114,7 +1124,7 @@ private struct HorizontalWaveformScrubber: View {
     }
 }
 
-/// 瀑布流单行：左侧时间节点与段落声波条，与右侧逐字稿卡片精确同行对齐。
+/// 瀑布流单行：右侧卡片决定行高，左侧连续时间脊线与自适应声波严格同行对齐，支持卡片内直接原位编辑。
 private struct TranscriptWaterfallRow: View {
     let segment: TranscriptSegment
     let createdAt: Date
@@ -1125,75 +1135,103 @@ private struct TranscriptWaterfallRow: View {
     let isFirst: Bool
     let isLast: Bool
     let isCurrent: Bool
+    let isPlayed: Bool
     let isSearchMatch: Bool
     let hasBookmark: Bool
+    let isEditing: Bool
+    @Binding var inlineEditText: String
+    var focusedSegmentID: FocusState<UUID?>.Binding
     let onTapPlay: () -> Void
-    let onTapEdit: () -> Void
+    let onStartEdit: () -> Void
+    let onSaveEdit: () -> Void
+    let onCancelEdit: () -> Void
 
-    private var segmentAmplitudes: [Float] {
-        let count = 6
-        guard !waveformSamples.isEmpty else {
-            return [0.32, 0.72, 0.55, 0.85, 0.48, 0.28]
-        }
-        let startRatio = min(max(segment.startTime / max(totalDuration, 0.01), 0), 1)
-        let endRatio = min(max(max(segment.endTime, segment.startTime + 0.5) / max(totalDuration, 0.01), startRatio), 1)
-        return (0..<count).map { idx in
-            let r = startRatio + (endRatio - startRatio) * (Double(idx) / Double(max(count - 1, 1)))
-            let sampleIdx = min(waveformSamples.count - 1, max(0, Int(r * Double(waveformSamples.count))))
-            return min(max(waveformSamples[sampleIdx], 0.16), 1.0)
-        }
-    }
+    private var gutterWidth: CGFloat { 62 }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            // 左侧时间节点 + 瀑布连接竖线与迷你竖向声波
-            VStack(spacing: 0) {
-                Rectangle()
-                    .fill(isFirst ? Color.clear : Color.secondary.opacity(0.2))
-                    .frame(width: 1.5, height: 10)
-
-                HStack(spacing: 4) {
-                    Text(formatDisplayTimestamp(offset: segment.startTime, createdAt: createdAt, preferClock: preferClockTime))
-                        .font(.system(size: 11, weight: isCurrent ? .bold : .semibold, design: .rounded).monospacedDigit())
-                        .foregroundStyle(isCurrent ? Color.accentColor : Color.secondary)
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.85)
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-
-                    Circle()
-                        .fill(isCurrent ? Color.accentColor : (hasBookmark ? Color.orange : Color(.systemBackground)))
-                        .frame(width: isCurrent ? 9 : 7, height: isCurrent ? 9 : 7)
-                        .overlay(
-                            Circle()
-                                .stroke(isCurrent ? Color.accentColor : (hasBookmark ? Color.orange : Color.secondary.opacity(0.45)), lineWidth: 1.5)
-                        )
-                }
-
-                HStack(spacing: 4) {
-                    if audioExists || !waveformSamples.isEmpty {
-                        VStack(spacing: 2) {
-                            ForEach(Array(segmentAmplitudes.enumerated()), id: \.offset) { _, amp in
-                                Capsule()
-                                    .fill(isCurrent ? Color.accentColor.opacity(0.85) : Color.secondary.opacity(0.28))
-                                    .frame(width: max(4, CGFloat(amp) * 26), height: 2.2)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.top, 5)
-                    } else {
-                        Spacer(minLength: 0)
-                    }
-
-                    Rectangle()
-                        .fill(isLast ? Color.clear : Color.secondary.opacity(0.2))
-                        .frame(width: 1.5)
-                        .frame(maxHeight: .infinity)
-                }
-                .padding(.trailing, 3)
+        rightCard
+            .padding(.leading, gutterWidth + 6)
+            .padding(.bottom, isLast ? 0 : 6)
+            .overlay(alignment: .topLeading) {
+                leftTimelineGutter
+                    .frame(width: gutterWidth)
+                    .frame(maxHeight: .infinity)
             }
-            .frame(width: 70)
+    }
 
-            // 右侧逐字稿内容卡片（首行与左侧时刻完全水平齐平）
+    private var leftTimelineGutter: some View {
+        ZStack(alignment: .topLeading) {
+            Canvas { context, size in
+                let spineX: CGFloat = size.width - 5.5
+                let dotY: CGFloat = 15.0
+                let topY: CGFloat = isFirst ? dotY : 0
+                let bottomY: CGFloat = isLast ? min(dotY, size.height) : size.height
+
+                // 连续贯穿的单一垂直时间脊线（零错位、零断档）
+                if bottomY > topY {
+                    let spineRect = CGRect(x: spineX - 0.75, y: topY, width: 1.5, height: bottomY - topY)
+                    let spineColor: Color = (isPlayed || isCurrent) ? Color.accentColor.opacity(0.45) : Color.secondary.opacity(0.22)
+                    context.fill(Path(spineRect), with: .color(spineColor))
+                }
+
+                // 自适应高度的迷你声波（仅在卡片剩余高度充足时绘制，短单行卡绝不溢出）
+                let waveTop: CGFloat = 27.0
+                let waveBottom: CGFloat = size.height - (isLast ? 8.0 : 12.0)
+                let availH = waveBottom - waveTop
+                if availH >= 10, (audioExists || !waveformSamples.isEmpty) {
+                    let pitch: CGFloat = 4.2
+                    let barH: CGFloat = 2.0
+                    let count = min(14, max(Int(availH / pitch), 1))
+                    let startRatio = min(max(segment.startTime / max(totalDuration, 0.01), 0), 1)
+                    let endRatio = min(max(max(segment.endTime, segment.startTime + 1.0) / max(totalDuration, 0.01), startRatio), 1)
+                    let maxBarW: CGFloat = max(spineX - 16.0, 14.0)
+
+                    for idx in 0..<count {
+                        let y = waveTop + CGFloat(idx) * pitch
+                        let frac = count > 1 ? Double(idx) / Double(count - 1) : 0.5
+                        let ratio = startRatio + (endRatio - startRatio) * frac
+                        let baseAmp: Float
+                        if !waveformSamples.isEmpty {
+                            let sIdx = min(waveformSamples.count - 1, max(0, Int(ratio * Double(waveformSamples.count))))
+                            baseAmp = waveformSamples[sIdx]
+                        } else {
+                            baseAmp = 0.55
+                        }
+                        // 长录音采样稀疏时叠加平滑语调起伏，避免每行声波千篇一律
+                        let phase = segment.startTime * 1.37 + Double(idx) * 1.15
+                        let mod = Float(0.68 + 0.32 * sin(phase))
+                        let amp = min(max(baseAmp * mod, 0.2), 1.0)
+                        let w = max(4.0, CGFloat(amp) * maxBarW)
+                        let barRect = CGRect(x: spineX - 7.0 - w, y: y, width: w, height: barH)
+                        let barColor: Color = isCurrent
+                            ? Color.accentColor.opacity(0.88)
+                            : (isPlayed ? Color.accentColor.opacity(0.42) : Color.secondary.opacity(0.28))
+                        context.fill(Path(roundedRect: barRect, cornerRadius: 1.0), with: .color(barColor))
+                    }
+                }
+
+                // 时间节点圆点（与卡片首行中心精确齐平）
+                let radius: CGFloat = isCurrent ? 4.5 : 3.5
+                let dotRect = CGRect(x: spineX - radius, y: dotY - radius, width: radius * 2, height: radius * 2)
+                let fillColor: Color = isCurrent ? Color.accentColor : (hasBookmark ? Color.orange : Color(.systemBackground))
+                let strokeColor: Color = (isCurrent || isPlayed) ? Color.accentColor : (hasBookmark ? Color.orange : Color.secondary.opacity(0.45))
+                context.fill(Path(ellipseIn: dotRect), with: .color(fillColor))
+                context.stroke(Path(ellipseIn: dotRect), with: .color(strokeColor), lineWidth: 1.6)
+            }
+
+            Text(formatDisplayTimestamp(offset: segment.startTime, createdAt: createdAt, preferClock: preferClockTime))
+                .font(.system(size: 10.5, weight: isCurrent ? .bold : .semibold, design: .rounded).monospacedDigit())
+                .foregroundStyle(isCurrent ? Color.accentColor : (isPlayed ? Color.accentColor.opacity(0.8) : Color.secondary))
+                .lineLimit(1)
+                .minimumScaleFactor(0.85)
+                .frame(width: gutterWidth - 11, alignment: .trailing)
+                .padding(.top, 8.5)
+        }
+        .allowsHitTesting(false)
+    }
+
+    private var rightCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top, spacing: 6) {
                 VStack(alignment: .leading, spacing: 4) {
                     if !segment.speakerLabel.isEmpty || hasBookmark {
@@ -1214,128 +1252,76 @@ private struct TranscriptWaterfallRow: View {
                         }
                     }
 
-                    Text(segment.text)
-                        .font(.body)
-                        .fontWeight(isCurrent ? .semibold : .regular)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-
-                Button(action: onTapEdit) {
-                    Image(systemName: "pencil")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(4)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.horizontal, 11)
-            .padding(.vertical, 9)
-            .background(
-                isCurrent
-                ? Color.accentColor.opacity(0.14)
-                : (isSearchMatch ? Color.orange.opacity(0.14) : Color(.secondarySystemGroupedBackground)),
-                in: RoundedRectangle(cornerRadius: 12, style: .continuous)
-            )
-            .padding(.bottom, isLast ? 0 : 8)
-            .contentShape(Rectangle())
-            .onTapGesture(perform: onTapPlay)
-        }
-    }
-}
-
-private struct SegmentEditorSheet: View {
-    let segment: TranscriptSegment
-    let createdAt: Date
-    let preferClockTime: Bool
-    let audioExists: Bool
-    let onPlaySegment: () -> Void
-    let onSave: (String) -> Void
-
-    @Environment(\.dismiss) private var dismiss
-    @State private var draftText: String
-    @FocusState private var isEditorFocused: Bool
-
-    init(
-        segment: TranscriptSegment,
-        createdAt: Date,
-        preferClockTime: Bool,
-        audioExists: Bool,
-        onPlaySegment: @escaping () -> Void,
-        onSave: @escaping (String) -> Void
-    ) {
-        self.segment = segment
-        self.createdAt = createdAt
-        self.preferClockTime = preferClockTime
-        self.audioExists = audioExists
-        self.onPlaySegment = onPlaySegment
-        self.onSave = onSave
-        self._draftText = State(initialValue: segment.text)
-    }
-
-    var body: some View {
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(formatDisplayTimestamp(offset: segment.startTime, createdAt: createdAt, preferClock: preferClockTime))
-                        .font(.caption.monospacedDigit().weight(.semibold))
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Color.accentColor.opacity(0.12), in: Capsule())
-                        .foregroundStyle(Color.accentColor)
-
-                    if !segment.speakerLabel.isEmpty {
-                        Text(segment.speakerLabel)
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.purple)
+                    if isEditing {
+                        TextField("修正这段逐字稿...", text: $inlineEditText, axis: .vertical)
+                            .font(.body)
+                            .lineLimit(1...8)
+                            .focused(focusedSegmentID, equals: segment.id)
+                            .textFieldStyle(.plain)
+                            .padding(8)
+                            .background(Color(.systemBackground), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .stroke(Color.accentColor.opacity(0.55), lineWidth: 1)
+                            )
+                    } else {
+                        Text(segment.text)
+                            .font(.body)
+                            .fontWeight(isCurrent ? .semibold : .regular)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
+                }
 
+                if !isEditing {
+                    Button(action: onStartEdit) {
+                        Image(systemName: "pencil")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .padding(4)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if isEditing {
+                HStack(spacing: 8) {
                     Spacer()
+                    Button("取消", action: onCancelEdit)
+                        .font(.caption.weight(.medium))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.secondary.opacity(0.14), in: Capsule())
+                        .foregroundStyle(.primary)
+                        .buttonStyle(.plain)
 
-                    if audioExists {
-                        Button {
-                            onPlaySegment()
-                        } label: {
-                            Label("试听本段", systemImage: "play.circle.fill")
-                                .font(.caption.weight(.medium))
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-
-                TextEditor(text: $draftText)
-                    .font(.body)
-                    .focused($isEditorFocused)
-                    .padding(8)
-                    .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .stroke(Color.primary.opacity(0.08), lineWidth: 1)
-                    )
-            }
-            .padding()
-            .background(Color(.systemGroupedBackground))
-            .navigationTitle("编辑逐字稿")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("保存") {
-                        let cleaned = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onSave(cleaned.isEmpty ? segment.text : cleaned)
-                        dismiss()
-                    }
-                    .fontWeight(.semibold)
-                }
-            }
-            .onAppear {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    isEditorFocused = true
+                    Button("保存", action: onSaveEdit)
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 5)
+                        .background(Color.accentColor, in: Capsule())
+                        .foregroundStyle(.white)
+                        .buttonStyle(.plain)
                 }
             }
         }
-        .presentationDetents([.medium, .large])
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(
+            isEditing
+            ? Color.accentColor.opacity(0.10)
+            : (isCurrent
+               ? Color.accentColor.opacity(0.13)
+               : (isSearchMatch ? Color.orange.opacity(0.14) : Color(.secondarySystemGroupedBackground))),
+            in: RoundedRectangle(cornerRadius: 12, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .stroke(
+                    isEditing ? Color.accentColor.opacity(0.45) : (isCurrent ? Color.accentColor.opacity(0.28) : Color.clear),
+                    lineWidth: 0.8
+                )
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(perform: onTapPlay)
     }
 }

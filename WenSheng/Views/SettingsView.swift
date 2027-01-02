@@ -22,6 +22,7 @@ struct SettingsView: View {
     @State private var showQwenAPIKeyPlain = false
     @State private var qwenTestStatus = ""
     @State private var showQwenConfig = false
+    @State private var hasInitializedQwenExpand = false
     @FocusState private var focusedField: String?
 
     private var estimatedAudioMB: Double {
@@ -87,12 +88,19 @@ struct SettingsView: View {
                 if let active = aiService.selectedProfile {
                     apiKeyInput = aiService.apiKey(for: active.id)
                 }
-                qwenAPIKeyInput = QwenASREngine.readAPIKey()
-                showQwenConfig = (queueManager.engineType == .qwenASRFlash || queueManager.engineType == .qwenASRFiletrans)
+                let savedQwenKey = QwenASREngine.readAPIKey()
+                qwenAPIKeyInput = savedQwenKey
+                if !hasInitializedQwenExpand {
+                    hasInitializedQwenExpand = true
+                    showQwenConfig = (queueManager.engineType == .qwenASR)
+                        && savedQwenKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                }
             }
             .onChange(of: queueManager.engineType) { _, newEngine in
-                if newEngine == .qwenASRFlash || newEngine == .qwenASRFiletrans {
-                    showQwenConfig = true
+                if newEngine == .qwenASR {
+                    showQwenConfig = QwenASREngine.readAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                } else {
+                    showQwenConfig = false
                 }
             }
             .onChange(of: aiService.selectedProfileID) { _, newID in
@@ -172,7 +180,7 @@ struct SettingsView: View {
                 Toggle("高精度搜索（Beam = 8，提升中文准确率）", isOn: $queueManager.highAccuracyBeam)
             }
 
-            DisclosureGroup("千问 ASR API 设置（DashScope 百炼）", isExpanded: $showQwenConfig) {
+            DisclosureGroup(isExpanded: $showQwenConfig) {
                 HStack {
                     Text("区域预设")
                         .font(.subheadline)
@@ -227,12 +235,12 @@ struct SettingsView: View {
                     .buttonStyle(.borderless)
                 }
 
-                TextField("Flash 模型名", text: $queueManager.qwenFlashModel)
+                TextField("Flash 模型名（≤3分钟短录音）", text: $queueManager.qwenFlashModel)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .focused($focusedField, equals: "qwenFlashModel")
 
-                TextField("Filetrans 模型名", text: $queueManager.qwenFiletransModel)
+                TextField("Filetrans 模型名（>3分钟长录音）", text: $queueManager.qwenFiletransModel)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .focused($focusedField, equals: "qwenFiletransModel")
@@ -244,9 +252,7 @@ struct SettingsView: View {
                     Button("测试千问 ASR 连通性") {
                         QwenASREngine.saveAPIKey(qwenAPIKeyInput)
                         qwenTestStatus = "正在测试..."
-                        let targetModel = queueManager.engineType == .qwenASRFiletrans
-                            ? queueManager.qwenFiletransModel
-                            : queueManager.qwenFlashModel
+                        let targetModel = queueManager.qwenFlashModel
                         Task {
                             do {
                                 try await QwenASREngine.shared.testConnectivity(
@@ -254,7 +260,11 @@ struct SettingsView: View {
                                     apiKey: qwenAPIKeyInput,
                                     model: targetModel
                                 )
-                                qwenTestStatus = "✅ 连接与鉴权正常"
+                                qwenTestStatus = "✅ 连接与鉴权正常，即将自动收起"
+                                try? await Task.sleep(nanoseconds: 800_000_000)
+                                withAnimation(.easeInOut(duration: 0.25)) {
+                                    showQwenConfig = false
+                                }
                             } catch {
                                 qwenTestStatus = "❌ \(error.localizedDescription)"
                             }
@@ -281,6 +291,19 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
+            } label: {
+                let hasQwenKey = !qwenAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                HStack(spacing: 6) {
+                    Text("千问 ASR API 设置（DashScope）")
+                        .lineLimit(1)
+                    Spacer()
+                    Text(hasQwenKey ? "已存 Key" : "未填 Key")
+                        .font(.caption2)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background((hasQwenKey ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                        .foregroundStyle(hasQwenKey ? Color.green : Color.orange)
+                }
             }
 
             Toggle("转写完成后自动 AI 同音纠错", isOn: $queueManager.autoAICorrect)
@@ -297,10 +320,8 @@ struct SettingsView: View {
             return "TinyASR 为开源 35MB 轻量端侧模型，纯本地离线；中文口语若偶发同音错字，可开启「自动 AI 同音纠错」或在详情页点「AI 同音纠错」。"
         case .appleSpeech:
             return "苹果系统引擎中文准确度与标点显著更高（支持端侧离线听写，若系统未缓存离线包将自动联网兜底）。"
-        case .qwenASRFlash:
-            return "千问 Flash（qwen-audio-3.1-asr-flash）：自动按 60 秒分片直接发送 WAV Base64 识别，无需配置 OSS，适合中短录音快速转写。"
-        case .qwenASRFiletrans:
-            return "千问长音频（qwen-audio-3.1-asr-flash-filetrans）：自动上传音频至百炼临时 OSS 并异步轮询，返回毫秒级精确句段时间戳，适合长时间会议与导入音频。"
+        case .qwenASR:
+            return "千问云端 ASR 已整合为智能选型：3 分钟以内自动用 Flash 并发直出（5 路并发 90 秒分片）；超过 3 分钟自动切换 Filetrans 整段云端异步转写（支持说话人分离），2 小时录音大幅提速。"
         }
     }
 
