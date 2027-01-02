@@ -1,0 +1,78 @@
+name: Build unsigned IPA
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show Xcode and Swift versions
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos swiftc --version
+
+      - name: Compile and package unsigned IPA
+        run: |
+          set -euxo pipefail
+          rm -rf build DeviceProbe-unsigned.ipa
+          mkdir -p build/Payload/DeviceProbe.app
+          SDK_PATH="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos swiftc \
+            -O \
+            -parse-as-library \
+            -module-name DeviceProbe \
+            -target arm64-apple-ios16.0 \
+            -sdk "$SDK_PATH" \
+            -framework SwiftUI -framework UIKit -framework Foundation \
+            -framework CFNetwork -framework Network -framework CoreLocation \
+            -framework Photos -framework Contacts -framework EventKit \
+            -framework CoreMotion -framework CoreBluetooth -framework AVFoundation \
+            -framework LocalAuthentication -framework AppTrackingTransparency \
+            -framework AdSupport -framework StoreKit \
+            -framework CoreHaptics -framework GameController \
+            -framework PassKit -framework UserNotifications \
+            -framework DeviceCheck -framework MetricKit -framework CoreTelephony \
+            DeviceProbe.swift \
+            -o build/Payload/DeviceProbe.app/DeviceProbe
+          cp Info.plist build/Payload/DeviceProbe.app/Info.plist
+          cp AppIcon60x60@2x.png AppIcon60x60@3x.png AppIcon76x76@2x.png AppIcon83.5x83.5@2x.png build/Payload/DeviceProbe.app/
+          xcrun actool Assets.xcassets \
+            --compile build/Payload/DeviceProbe.app \
+            --platform iphoneos \
+            --minimum-deployment-target 16.0 \
+            --app-icon AppIcon \
+            --output-partial-info-plist build/actool-partial.plist
+          ls -lh build/Payload/DeviceProbe.app/Assets.car build/Payload/DeviceProbe.app/AppIcon*.png
+          /usr/libexec/PlistBuddy -c 'Print :CFBundleIcons' build/Payload/DeviceProbe.app/Info.plist
+          printf 'APPL????' > build/Payload/DeviceProbe.app/PkgInfo
+          chmod +x build/Payload/DeviceProbe.app/DeviceProbe
+          plutil -lint build/Payload/DeviceProbe.app/Info.plist
+          file build/Payload/DeviceProbe.app/DeviceProbe
+          cd build
+          zip -r ../DeviceProbe-unsigned.ipa Payload
+          cd ..
+          ls -lh DeviceProbe-unsigned.ipa
+          unzip -l DeviceProbe-unsigned.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DeviceProbe-unsigned
+          path: DeviceProbe-unsigned.ipa
+          if-no-files-found: error
+
+      - name: Publish IPA as release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "build-${{ github.run_number }}" DeviceProbe-unsigned.ipa \
+            --title "DeviceProbe build ${{ github.run_number }}" \
+            --notes "Unsigned IPA, sign before installing."
