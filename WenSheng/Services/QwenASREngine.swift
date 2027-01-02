@@ -214,54 +214,104 @@ final class QwenASREngine {
         req.setValue("disable", forHTTPHeaderField: "X-DashScope-SSE")
 
         let dataURI = "data:audio/wav;base64,\(wavData.base64EncodedString())"
-        var asrOptions: [String: Any] = [
-            "enable_itn": enableITN,
-            "enable_lid": true
-        ]
-        if let qwenLang = Self.qwenLanguageParam(for: languageCode) {
-            asrOptions["language"] = qwenLang
-        }
+        let isQwen3 = Self.isLegacyQwen3ASRModel(model)
 
-        let payload: [String: Any] = [
-            "model": model,
-            "input": [
-                "messages": [
-                    [
-                        "role": "user",
-                        "content": [
-                            ["audio": dataURI]
+        let payload: [String: Any]
+        if isQwen3 {
+            var asrOptions: [String: Any] = [
+                "enable_itn": enableITN,
+                "enable_lid": true
+            ]
+            if let qwenLang = Self.qwenLanguageParam(for: languageCode) {
+                asrOptions["language"] = qwenLang
+            }
+            payload = [
+                "model": model,
+                "input": [
+                    "messages": [
+                        [
+                            "role": "user",
+                            "content": [
+                                ["audio": dataURI]
+                            ]
                         ]
                     ]
+                ],
+                "parameters": [
+                    "asr_options": asrOptions
                 ]
-            ],
-            "parameters": [
-                "asr_options": asrOptions
             ]
-        ]
+        } else {
+            // qwen-audio-3.1-asr-flash / qwen-audio-3.0-asr-flash / qwen-audio-4-asr 标准 HTTP 协议：
+            // content 使用 type="input_audio"，且 parameters 必须显式指定 format="wav"（缺之会报 UNSUPPORTED_FORMAT: format is empty）
+            var params: [String: Any] = [
+                "format": "wav",
+                "sample_rate": "16000"
+            ]
+            if let qwenLang = Self.qwenLanguageParam(for: languageCode) {
+                params["language_hints"] = [qwenLang]
+            }
+            payload = [
+                "model": model,
+                "input": [
+                    "messages": [
+                        [
+                            "role": "user",
+                            "content": [
+                                [
+                                    "type": "input_audio",
+                                    "input_audio": [
+                                        "data": dataURI
+                                    ]
+                                ]
+                            ]
+                        ]
+                    ]
+                ],
+                "parameters": params
+            ]
+        }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 
-        if (200..<300).contains(status),
-           let output = json?["output"] as? [String: Any],
-           let choices = output["choices"] as? [[String: Any]],
-           let message = choices.first?["message"] as? [String: Any] {
+        if (200..<300).contains(status), let json {
+            let output = json["output"] as? [String: Any]
             var extracted = ""
-            if let str = message["content"] as? String {
-                extracted = str
-            } else if let parts = message["content"] as? [[String: Any]] {
-                extracted = parts.compactMap { $0["text"] as? String }.joined()
-            }
             var detected: String?
-            if let annotations = message["annotations"] as? [[String: Any]] {
-                for ann in annotations {
-                    if let lang = ann["language"] as? String, !lang.isEmpty {
-                        detected = Self.normalizeBackLanguageCode(lang)
-                        break
+
+            // 1. qwen-audio-3.1 / 3.0（在 output 内）与 qwen-audio-4（在顶层）的直接文本/句段结构
+            if let directText = (output?["text"] as? String) ?? (json["text"] as? String), !directText.isEmpty {
+                extracted = directText
+            } else if let sentences = (output?["sentences"] as? [[String: Any]]) ?? (json["sentences"] as? [[String: Any]]),
+                      !sentences.isEmpty {
+                extracted = sentences.compactMap { $0["text"] as? String }.joined()
+            } else if let sentence = (output?["sentence"] as? [String: Any]) ?? (json["sentence"] as? [String: Any]),
+                      let st = sentence["text"] as? String {
+                extracted = st
+            } else if let choices = output?["choices"] as? [[String: Any]],
+                      let message = choices.first?["message"] as? [String: Any] {
+                // 2. qwen3-asr-flash 兼容结构
+                if let str = message["content"] as? String {
+                    extracted = str
+                } else if let parts = message["content"] as? [[String: Any]] {
+                    extracted = parts.compactMap { $0["text"] as? String }.joined()
+                }
+                if let annotations = message["annotations"] as? [[String: Any]] {
+                    for ann in annotations {
+                        if let lang = ann["language"] as? String, !lang.isEmpty {
+                            detected = Self.normalizeBackLanguageCode(lang)
+                            break
+                        }
                     }
                 }
+            } else if output != nil || json["request_id"] != nil {
+                // 连通性测试发送 0.25s 静音时，部分版本只返回空 sentence/usage，也视作鉴权与格式通过
+                extracted = ""
+            } else {
+                throw Self.dashScopeError(status: status, data: data, json: json)
             }
             return (extracted.trimmingCharacters(in: .whitespacesAndNewlines), detected)
         }
@@ -442,20 +492,35 @@ final class QwenASREngine {
         req.setValue("enable", forHTTPHeaderField: "X-DashScope-Async")
         req.setValue("enable", forHTTPHeaderField: "X-DashScope-OssResourceResolve")
 
-        var params: [String: Any] = [
-            "enable_itn": enableITN,
-            "enable_words": true,
-            "diarization_enabled": enableDiarization
-        ]
-        if let qwenLang = Self.qwenLanguageParam(for: languageCode) {
-            params["language"] = qwenLang
+        let isQwen3 = Self.isLegacyQwen3ASRModel(model)
+        let inputObj: [String: Any]
+        var params: [String: Any]
+
+        if isQwen3 {
+            inputObj = ["file_url": ossURI]
+            params = [
+                "enable_itn": enableITN,
+                "enable_words": true,
+                "diarization_enabled": enableDiarization
+            ]
+            if let qwenLang = Self.qwenLanguageParam(for: languageCode) {
+                params["language"] = qwenLang
+            }
+        } else {
+            // qwen-audio-3.1-asr-flash-filetrans 官方要求 input.file_urls 为数组且 parameters 必填
+            inputObj = ["file_urls": [ossURI]]
+            params = [
+                "channel_id": [0],
+                "diarization_enabled": enableDiarization
+            ]
+            if let qwenLang = Self.qwenLanguageParam(for: languageCode) {
+                params["language_hints"] = [qwenLang]
+            }
         }
 
         let payload: [String: Any] = [
             "model": model,
-            "input": [
-                "file_url": ossURI
-            ],
+            "input": inputObj,
             "parameters": params
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
@@ -499,10 +564,21 @@ final class QwenASREngine {
                    let resURL = URL(string: urlStr) {
                     return resURL
                 }
-                if let results = output["results"] as? [[String: Any]],
-                   let urlStr = results.first?["transcription_url"] as? String,
-                   let resURL = URL(string: urlStr) {
-                    return resURL
+                if let results = output["results"] as? [[String: Any]] {
+                    if let ok = results.first(where: { ($0["subtask_status"] as? String)?.uppercased() == "SUCCEEDED" }),
+                       let urlStr = ok["transcription_url"] as? String,
+                       let resURL = URL(string: urlStr) {
+                        return resURL
+                    }
+                    if let urlStr = results.first?["transcription_url"] as? String,
+                       let resURL = URL(string: urlStr) {
+                        return resURL
+                    }
+                    if let failed = results.first(where: { ($0["subtask_status"] as? String)?.uppercased() == "FAILED" }) {
+                        let subMsg = (failed["message"] as? String) ?? (failed["code"] as? String) ?? "SUBTASK_FAILED"
+                        throw NSError(domain: "QwenASR", code: -5,
+                                      userInfo: [NSLocalizedDescriptionKey: "千问转写子任务失败：\(subMsg)"])
+                    }
                 }
                 throw NSError(domain: "QwenASR", code: -4,
                               userInfo: [NSLocalizedDescriptionKey: "任务已完成但未返回结果链接"])
@@ -649,6 +725,10 @@ final class QwenASREngine {
         var sum: Float = 0
         for s in samples { sum += s * s }
         return sqrt(sum / Float(samples.count))
+    }
+
+    private static func isLegacyQwen3ASRModel(_ model: String) -> Bool {
+        model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("qwen3-")
     }
 
     private static func qwenLanguageParam(for code: String) -> String? {
