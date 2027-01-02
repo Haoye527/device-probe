@@ -11,6 +11,7 @@ struct RecordingStatsCard: View {
     }
 
     let recordings: [RecordingItem]
+    var onJumpToDateHour: ((Date, Int?) -> Void)? = nil
 
     @AppStorage("home_stats_expanded") private var isExpanded = true
     @State private var granularity: Granularity = .year
@@ -138,42 +139,10 @@ struct RecordingStatsCard: View {
                 case .day:
                     dailySection
                 }
-
-                transcriptionTimingSummary
             }
         }
         .padding(14)
         .background(Color(.secondarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-    }
-
-    @ViewBuilder
-    private var transcriptionTimingSummary: some View {
-        let timedItems = recordings.filter { $0.transcriptionDurationSeconds > 0 }
-        if !timedItems.isEmpty {
-            let audioSum = timedItems.reduce(0.0) { $0 + $1.duration }
-            let costSum = timedItems.reduce(0.0) { $0 + $1.transcriptionDurationSeconds }
-            let speed = costSum > 0.1 ? audioSum / costSum : 0
-            HStack(spacing: 6) {
-                Image(systemName: "bolt.horizontal.circle.fill")
-                    .font(.caption)
-                    .foregroundStyle(AppTheme.accent)
-                Text("转写耗时：\(timedItems.count) 条共耗时 \(formatTime(costSum))")
-                    .font(.system(size: 11, weight: .medium).monospacedDigit())
-                    .foregroundStyle(.primary)
-                Spacer(minLength: 4)
-                if speed >= 1 {
-                    Text(String(format: "%.1fx 倍速", speed))
-                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(AppTheme.accent.opacity(0.12), in: Capsule())
-                        .foregroundStyle(AppTheme.accent)
-                }
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 7)
-            .background(Color(.tertiarySystemGroupedBackground), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-        }
     }
 
     // MARK: - 一年统计（52周 × 7天热力图）
@@ -338,6 +307,7 @@ struct RecordingStatsCard: View {
                     let bucket = dayMap[day] ?? DayBucket()
                     let lvl = level(count: bucket.count, duration: bucket.duration, maxScore: maxScore)
                     let isSelected = selectedMonthDay == day
+                    let cellDate = cal.date(byAdding: .day, value: day - 1, to: monthStart) ?? monthStart
 
                     ZStack {
                         RoundedRectangle(cornerRadius: 5, style: .continuous)
@@ -353,7 +323,10 @@ struct RecordingStatsCard: View {
                     )
                     .id("day_\(day)")
                     .onTapGesture {
-                        selectedMonthDay = (selectedMonthDay == day) ? nil : day
+                        selectedMonthDay = day
+                        if bucket.count > 0 {
+                            onJumpToDateHour?(cellDate, nil)
+                        }
                     }
                 }
             }
@@ -470,7 +443,10 @@ struct RecordingStatsCard: View {
                             .foregroundStyle(.secondary)
                     }
                     .onTapGesture {
-                        selectedHour = (selectedHour == hour) ? nil : hour
+                        selectedHour = hour
+                        if bucket.count > 0 {
+                            onJumpToDateHour?(targetDate, hour)
+                        }
                     }
                 }
             }
@@ -546,23 +522,17 @@ struct RecordingStatsCard: View {
                     .foregroundStyle(.primary)
                     .lineLimit(1)
             } else {
-                Text("点按方块查看明细")
+                Text("点按有记录方块可直达时间线")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 4)
             HStack(spacing: 3) {
-                Text("较少的")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
                 ForEach(0...4, id: \.self) { lvl in
                     RoundedRectangle(cornerRadius: 2, style: .continuous)
                         .fill(heatColor(for: lvl))
                         .frame(width: 9, height: 9)
                 }
-                Text("更多的")
-                    .font(.system(size: 10))
-                    .foregroundStyle(.secondary)
             }
         }
     }

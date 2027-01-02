@@ -2,8 +2,14 @@ import SwiftUI
 import SwiftData
 import UniformTypeIdentifiers
 
-/// 「时间线」页面：顶部「时间线 + 回今天」+ 一周日期条，下方展示 AI 智能命名的录音条目并支持独立不截断筛选。
+/// 「时间线」页面：连续全量语音流水（支持搜索、分类/标星筛选），并响应统计热力图的日期/时段精准定位。
 struct RecordingsListView: View {
+    @Binding var jumpFilter: TimelineDateFilter?
+
+    init(jumpFilter: Binding<TimelineDateFilter?> = .constant(nil)) {
+        self._jumpFilter = jumpFilter
+    }
+
     @Environment(\.modelContext) private var modelContext
     @EnvironmentObject private var recorder: AudioRecorderService
     @EnvironmentObject private var modelManager: ModelDownloadManager
@@ -13,8 +19,6 @@ struct RecordingsListView: View {
 
     @AppStorage("prefer_clock_time") private var preferClockTime = true
     @AppStorage("group_recordings_by_time") private var groupByTime = true
-    @State private var selectedDate = Date()
-    @State private var filterBySelectedDate = false
     @State private var searchText = ""
     @State private var selectedScope = "全部"
     @State private var selectedCategoryFilter = "全部分类"
@@ -32,15 +36,14 @@ struct RecordingsListView: View {
         allRecordings.filter { !$0.isDeleted }
     }
 
-    private var activeDayKeys: Set<String> {
-        Set(activeRecordings.map { dayKeyString(for: $0.createdAt) })
-    }
-
     private var filteredRecordings: [RecordingItem] {
         let cal = Calendar.current
         return activeRecordings.filter { item in
-            if filterBySelectedDate && searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                guard cal.isDate(item.createdAt, inSameDayAs: selectedDate) else { return false }
+            if let jumpFilter {
+                guard cal.isDate(item.createdAt, inSameDayAs: jumpFilter.date) else { return false }
+                if let hour = jumpFilter.hour {
+                    guard cal.component(.hour, from: item.createdAt) == hour else { return false }
+                }
             }
 
             switch selectedScope {
@@ -109,12 +112,9 @@ struct RecordingsListView: View {
         NavigationStack {
             VStack(spacing: 0) {
                 timelineHeader
-                WeekDateStrip(selectedDate: $selectedDate, activeDayKeys: activeDayKeys)
-                    .padding(.horizontal, 16)
-                    .padding(.bottom, 8)
-                    .onChange(of: selectedDate) { _, _ in
-                        filterBySelectedDate = true
-                    }
+                if let jumpFilter {
+                    jumpFilterBanner(jumpFilter)
+                }
                 searchBar
                 filterRows
                 recordingList
@@ -150,34 +150,10 @@ struct RecordingsListView: View {
                 .foregroundStyle(.primary)
                 .lineLimit(1)
 
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    selectedDate = Date()
-                    filterBySelectedDate = true
-                }
-            } label: {
-                Text("回今天")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(Calendar.current.isDateInToday(selectedDate) && filterBySelectedDate ? AppTheme.inkForeground : Color.secondary)
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(
-                        Calendar.current.isDateInToday(selectedDate) && filterBySelectedDate
-                        ? AppTheme.ink
-                        : AppTheme.cardSurface,
-                        in: Capsule()
-                    )
-                    .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
-            }
-            .buttonStyle(.plain)
-
             Spacer(minLength: 8)
 
             HStack(spacing: 2) {
                 Menu {
-                    Toggle(isOn: $filterBySelectedDate) {
-                        Label("仅看所选日期", systemImage: "calendar.badge.clock")
-                    }
                     Toggle(isOn: $groupByTime) {
                         Label("按时间分组", systemImage: "calendar")
                     }
@@ -215,6 +191,36 @@ struct RecordingsListView: View {
         .padding(.bottom, 8)
     }
 
+    private func jumpFilterBanner(_ filter: TimelineDateFilter) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: "calendar.badge.clock")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(AppTheme.accent)
+            Text("已定位：\(filter.displayLabel)")
+                .font(.caption.weight(.medium).monospacedDigit())
+                .foregroundStyle(.primary)
+            Spacer()
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    jumpFilter = nil
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Text("显示全部")
+                    Image(systemName: "xmark.circle.fill")
+                }
+                .font(.caption.weight(.medium))
+                .foregroundStyle(AppTheme.accent)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
+        .background(AppTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .padding(.horizontal, 16)
+        .padding(.bottom, 6)
+    }
+
     private var searchBar: some View {
         HStack(spacing: 8) {
             Image(systemName: "magnifyingglass")
@@ -244,7 +250,7 @@ struct RecordingsListView: View {
         .padding(.bottom, 6)
     }
 
-    /// 拆分为「范围 + 日期开关」与「可横滑分类胶囊」两行，彻底避免右侧选项被截断。
+    /// 拆分为「范围」与「可横滑分类胶囊」两行，彻底避免右侧选项被截断。
     private var filterRows: some View {
         VStack(alignment: .leading, spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
@@ -264,27 +270,6 @@ struct RecordingsListView: View {
                         }
                         .buttonStyle(.plain)
                     }
-
-                    Divider()
-                        .frame(height: 14)
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.15)) {
-                            filterBySelectedDate.toggle()
-                        }
-                    } label: {
-                        Text(filterBySelectedDate ? "仅看当日" : "全部日期")
-                            .font(.caption.weight(.medium))
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background(
-                                filterBySelectedDate ? AppTheme.accent.opacity(0.14) : AppTheme.cardSurface,
-                                in: Capsule()
-                            )
-                            .foregroundStyle(filterBySelectedDate ? AppTheme.accent : Color.secondary)
-                    }
-                    .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 16)
             }
@@ -330,14 +315,14 @@ struct RecordingsListView: View {
                 } else {
                     VStack(spacing: 10) {
                         ContentUnavailableView(
-                            filterBySelectedDate ? "当天暂无录音" : "当前筛选下暂无记录",
+                            jumpFilter != nil ? "该时段暂无录音" : "当前筛选下暂无记录",
                             systemImage: "magnifyingglass",
-                            description: Text(filterBySelectedDate ? "点击下方按钮可切回查看全部历史日期" : "可切换上方范围/分类胶囊或清空搜索词")
+                            description: Text(jumpFilter != nil ? "点击下方按钮可切回查看全部历史日期" : "可切换上方范围/分类胶囊或清空搜索词")
                         )
-                        if filterBySelectedDate {
+                        if jumpFilter != nil {
                             Button("查看全部日期") {
                                 withAnimation(.easeInOut(duration: 0.15)) {
-                                    filterBySelectedDate = false
+                                    jumpFilter = nil
                                 }
                             }
                             .buttonStyle(.borderedProminent)

@@ -74,6 +74,25 @@ struct AIProfile: Identifiable, Codable, Hashable {
     }
 }
 
+struct QwenAPIEndpoint: Identifiable, Codable, Hashable {
+    var id: UUID
+    var name: String
+    var baseURL: String
+    var isEnabled: Bool
+
+    init(
+        id: UUID = UUID(),
+        name: String = "备用千问 Key",
+        baseURL: String = "https://dashscope.aliyuncs.com/api/v1",
+        isEnabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.baseURL = baseURL
+        self.isEnabled = isEnabled
+    }
+}
+
 enum AnalysisTemplate: String, CaseIterable, Codable, Identifiable {
     case meeting = "会议纪要"
     case interview = "访谈整理"
@@ -564,6 +583,19 @@ private let sharedDayKeyFormatter: DateFormatter = {
 
 func dayKeyString(for date: Date) -> String {
     sharedDayKeyFormatter.string(from: date)
+}
+
+struct TimelineDateFilter: Equatable {
+    let date: Date
+    let hour: Int?
+
+    var displayLabel: String {
+        let day = dayKeyString(for: date)
+        if let hour {
+            return String(format: "%@ · %02d:00–%02d:59", day, hour, hour)
+        }
+        return day
+    }
 }
 
 func formatTime(_ seconds: TimeInterval) -> String {

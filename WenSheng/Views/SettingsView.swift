@@ -1,238 +1,275 @@
 import SwiftUI
 import SwiftData
+import UniformTypeIdentifiers
 
-/// 极简设置页：一级页面只保留高频切换与核心开关，千问配置、离线模型列表、AI 接口编辑收敛进二级页。
-struct SettingsView: View {
-    @Environment(\.modelContext) private var modelContext
-    @EnvironmentObject private var modelManager: ModelDownloadManager
-    @EnvironmentObject private var aiService: AIService
+// MARK: - 二级子页：语音转文字（引擎配置 + 转写耗时统计）
+
+struct VoiceToTextSettingsView: View {
+    let recordings: [RecordingItem]
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
-    @Query private var recordings: [RecordingItem]
+    @State private var qwenEndpointCount = 0
 
-    @State private var cleanupStatus = ""
-    @State private var showAddProfileSheet = false
-    @State private var qwenHasKey = !QwenASREngine.readAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-    private var estimatedAudioMB: Double {
-        recordings.reduce(0) { sum, item in
-            guard let url = item.audioFileURL,
-                  let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue
-            else { return sum }
-            return sum + size / 1_000_000
-        }
-    }
-
-    private var downloadedLanguageCount: Int {
-        OfflineModelID.languagePacks.filter { modelManager.isDownloaded($0) }.count
+    private var timedItems: [RecordingItem] {
+        recordings
+            .filter { $0.transcriptionDurationSeconds > 0 }
+            .sorted { $0.createdAt > $1.createdAt }
     }
 
     var body: some View {
-        NavigationStack {
-            VStack(spacing: 0) {
-                PrimaryTabHeader(title: "设置")
-
-                Form {
-                    recognitionSection
-                    aiProfilesSection
-                    storageAndModelsSection
-
-                    Section {
-                        Color.clear
-                            .frame(height: queueManager.hasBottomHUD ? 148 : 84)
-                            .listRowBackground(Color.clear)
+        Form {
+            Section("转写引擎") {
+                Picker("默认转写引擎", selection: $queueManager.engineType) {
+                    ForEach(ASREngineType.allCases) { engine in
+                        Text(engine.rawValue).tag(engine)
                     }
                 }
-                .contentMargins(.top, 4, for: .scrollContent)
-            }
-            .background(AppTheme.pageBackground)
-            .toolbar(.hidden, for: .navigationBar)
-            .onAppear {
-                qwenHasKey = !QwenASREngine.readAPIKey().trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            }
-            .sheet(isPresented: $showAddProfileSheet) {
-                AddAIProfileSheet { name, provider, baseURL, model, key in
-                    aiService.addProfile(
-                        name: name,
-                        provider: provider,
-                        baseURL: baseURL,
-                        model: model,
-                        apiKey: key
-                    )
-                }
-            }
-        }
-    }
 
-    // MARK: - 1. 语音识别
-
-    private var recognitionSection: some View {
-        Section("语音识别") {
-            Picker("转写引擎", selection: $queueManager.engineType) {
-                ForEach(ASREngineType.allCases) { engine in
-                    Text(engine.rawValue).tag(engine)
-                }
-            }
-
-            if queueManager.engineType == .qwenASR {
-                NavigationLink(destination: QwenASRSettingsView(onKeyChanged: { hasKey in
-                    qwenHasKey = hasKey
-                })) {
-                    HStack {
-                        Text("千问 API 配置")
-                        Spacer()
-                        Text(qwenHasKey ? "已配置" : "未填 Key")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(qwenHasKey ? AppTheme.accent : AppTheme.danger)
-                    }
-                }
-                Toggle("说话人分离", isOn: $queueManager.qwenEnableDiarization)
-            } else if queueManager.engineType == .tinyASR {
-                Toggle("高精度搜索（Beam = 8）", isOn: $queueManager.highAccuracyBeam)
-            }
-
-            Toggle("转写后自动 AI 纠错", isOn: $queueManager.autoAICorrect)
-        }
-    }
-
-    // MARK: - 2. AI 分析接口
-
-    private var aiProfilesSection: some View {
-        Section("AI 分析接口") {
-            if aiService.profiles.isEmpty {
-                Text("尚未添加 AI 接口")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else {
-                ForEach(aiService.profiles) { profile in
-                    let isSelected = profile.id == aiService.selectedProfile?.id
-                    let hasKey = !aiService.apiKey(for: profile.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-                    HStack(spacing: 10) {
-                        Button {
-                            aiService.selectProfile(profile)
-                        } label: {
-                            HStack(spacing: 10) {
-                                Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                    .foregroundStyle(isSelected ? AppTheme.ink : Color.secondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(profile.name)
-                                        .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                        .foregroundStyle(.primary)
-                                    Text("\(profile.provider.rawValue) · \(profile.model)")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Text(hasKey ? "已存 Key" : "未填")
-                                    .font(.caption2.weight(.medium))
-                                    .foregroundStyle(hasKey ? AppTheme.accent : Color.secondary)
-                            }
-                            .contentShape(Rectangle())
+                if queueManager.engineType == .qwenASR {
+                    NavigationLink(destination: QwenASRSettingsView(onCredentialsChanged: {
+                        refreshQwenCount()
+                    })) {
+                        HStack {
+                            Text("千问 API 与高并发池")
+                            Spacer()
+                            Text(qwenEndpointCount > 0 ? "已配 \(qwenEndpointCount) 节点" : "未填 Key")
+                                .font(.caption.weight(.medium))
+                                .foregroundStyle(qwenEndpointCount > 0 ? AppTheme.accent : AppTheme.danger)
                         }
-                        .buttonStyle(.plain)
+                    }
+                    Toggle("极速切片并发（约 1 分钟出稿）", isOn: $queueManager.qwenFastConcurrentMode)
+                } else if queueManager.engineType == .tinyASR {
+                    Toggle("高精度搜索（Beam = 8）", isOn: $queueManager.highAccuracyBeam)
+                }
 
-                        NavigationLink(destination: AIProfileDetailView(profileID: profile.id)) {
-                            EmptyView()
-                        }
-                        .frame(width: 22)
-                    }
-                }
-                .onDelete { indexSet in
-                    for idx in indexSet {
-                        aiService.deleteProfile(aiService.profiles[idx])
-                    }
-                }
+                Toggle("转写后自动 AI 纠错", isOn: $queueManager.autoAICorrect)
             }
 
-            Button {
-                showAddProfileSheet = true
-            } label: {
-                Label("添加 AI 接口", systemImage: "plus.circle.fill")
-                    .foregroundStyle(AppTheme.accent)
-            }
-        }
-    }
-
-    // MARK: - 3. 离线模型与存储
-
-    private var storageAndModelsSection: some View {
-        Section("模型与存储") {
-            NavigationLink(destination: OfflineModelsDetailView()) {
-                HStack {
-                    Text("离线模型管理")
-                    Spacer()
-                    Text("已下载 \(downloadedLanguageCount) 个 · \(String(format: "%.0f", modelManager.totalModelSizeMB())) MB")
-                        .font(.caption.monospacedDigit())
+            Section("转写耗时统计") {
+                if timedItems.isEmpty {
+                    Text("暂无转写耗时记录，完成语音转写后会在此累计耗时与倍速。")
+                        .font(.caption)
                         .foregroundStyle(.secondary)
+                } else {
+                    let audioSum = timedItems.reduce(0.0) { $0 + $1.duration }
+                    let costSum = timedItems.reduce(0.0) { $0 + $1.transcriptionDurationSeconds }
+                    let speed = costSum > 0.1 ? audioSum / costSum : 0
+
+                    HStack(spacing: 8) {
+                        Image(systemName: "bolt.horizontal.circle.fill")
+                            .font(.body)
+                            .foregroundStyle(AppTheme.accent)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("转写耗时：\(timedItems.count) 条共耗时 \(formatTime(costSum))")
+                                .font(.subheadline.weight(.semibold).monospacedDigit())
+                            Text("累计处理音频 \(formatTime(audioSum))")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        if speed >= 1 {
+                            Text(String(format: "%.1fx 倍速", speed))
+                                .font(.caption.weight(.semibold).monospacedDigit())
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 3)
+                                .background(AppTheme.accent.opacity(0.12), in: Capsule())
+                                .foregroundStyle(AppTheme.accent)
+                        }
+                    }
+
+                    ForEach(timedItems.prefix(12)) { item in
+                        let itemSpeed = item.transcriptionDurationSeconds > 0.1
+                            ? item.duration / item.transcriptionDurationSeconds
+                            : 0
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.title)
+                                    .font(.subheadline)
+                                    .lineLimit(1)
+                                Text("\(item.transcriptionEngineName.isEmpty ? "语音引擎" : item.transcriptionEngineName) · 音频 \(formatTime(item.duration))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            VStack(alignment: .trailing, spacing: 2) {
+                                Text(formatTime(item.transcriptionDurationSeconds))
+                                    .font(.caption.weight(.semibold).monospacedDigit())
+                                if itemSpeed >= 1 {
+                                    Text(String(format: "%.1fx", itemSpeed))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundStyle(AppTheme.accent)
+                                }
+                            }
+                        }
+                    }
                 }
             }
-
-            HStack {
-                Text("原始音频占用")
-                Spacer()
-                Text("\(String(format: "%.1f", estimatedAudioMB)) MB")
-                    .font(.subheadline.monospacedDigit())
-                    .foregroundStyle(.secondary)
-            }
-
-            Button("清理已转写原音频（保留文字与标星）", role: .destructive) {
-                cleanNonStarredAudio()
-            }
-            .foregroundStyle(AppTheme.danger)
-
-            if !cleanupStatus.isEmpty {
-                Text(cleanupStatus)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
+        }
+        .navigationTitle("语音转文字")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            refreshQwenCount()
         }
     }
 
-    private func cleanNonStarredAudio() {
-        var cleanedCount = 0
-        var freedBytes: Double = 0
-        for item in recordings where !item.isStarred && !item.isAudioCleaned && item.hasValidTranscript {
-            if let url = item.audioFileURL {
-                let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.doubleValue ?? 0
-                try? FileManager.default.removeItem(at: url)
-                freedBytes += size
+    private func refreshQwenCount() {
+        let creds = (try? QwenASREngine.resolvedCredentials(
+            primaryBaseURL: queueManager.qwenBaseURL,
+            primaryAPIKey: QwenASREngine.readAPIKey()
+        )) ?? []
+        qwenEndpointCount = creds.count
+    }
+}
+
+// MARK: - 二级子页：每日自动备份（文件 / iCloud 云盘）
+
+struct BackupSettingsView: View {
+    @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var backupService: BackupService
+
+    @State private var showFolderPicker = false
+    @State private var folderError: String?
+    @State private var manualReportText = ""
+
+    var body: some View {
+        Form {
+            Section {
+                Toggle("每天自动增量备份", isOn: $backupService.autoDailyBackupEnabled)
+
+                Picker("备份内容", selection: $backupService.contentMode) {
+                    ForEach(BackupContentMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
+                }
+            } header: {
+                Text("自动备份策略")
+            } footer: {
+                Text("开启后，每天打开 App 或新增转写完成时，仅增量写入当天新增或有更新的内容，不重复占用空间。")
             }
-            item.isAudioCleaned = true
-            cleanedCount += 1
+
+            Section {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("当前目标位置")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(backupService.destinationDisplayName)
+                        .font(.subheadline.weight(.medium))
+                }
+
+                Button {
+                    showFolderPicker = true
+                } label: {
+                    Label("选择「iCloud 云盘」或「文件」文件夹", systemImage: "icloud.and.arrow.up")
+                        .foregroundStyle(AppTheme.accent)
+                }
+
+                if backupService.hasCustomFolder {
+                    Button("恢复默认本地目录（我的 iPhone / 闻声）") {
+                        backupService.clearCustomFolder()
+                    }
+                    .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("备份目录")
+            } footer: {
+                Text("提示：通过系统「文件」选择器授权 iCloud 云盘文件夹后，无需开发者付费证书即可把每日文字/录音自动同步到 iCloud；未选外部目录时默认存于「文件 App -> 我的 iPhone -> 闻声 -> WenShengBackups」。")
+            }
+
+            Section("手动执行与状态") {
+                Button {
+                    Task {
+                        let report = await backupService.performBackup(modelContext: modelContext, isAutomatic: false)
+                        manualReportText = report.summaryText
+                    }
+                } label: {
+                    HStack {
+                        Text("立即增量备份")
+                        Spacer()
+                        if backupService.isBackingUp {
+                            ProgressView().controlSize(.small)
+                        }
+                    }
+                }
+                .foregroundStyle(AppTheme.accent)
+                .disabled(backupService.isBackingUp)
+
+                if !manualReportText.isEmpty {
+                    Text(manualReportText)
+                        .font(.caption)
+                        .foregroundStyle(AppTheme.accent)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("最近一次结果")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(backupService.lastBackupStatus)
+                        .font(.caption)
+                        .foregroundStyle(.primary)
+                }
+            }
         }
-        try? modelContext.save()
-        if cleanedCount > 0 {
-            cleanupStatus = "已清理 \(cleanedCount) 条已转写音频，释放 \(String(format: "%.1f", freedBytes / 1_000_000)) MB"
-        } else {
-            cleanupStatus = "没有可清理的已转写非标星音频"
+        .navigationTitle("自动备份")
+        .navigationBarTitleDisplayMode(.inline)
+        .fileImporter(
+            isPresented: $showFolderPicker,
+            allowedContentTypes: [.folder],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                do {
+                    try backupService.setCustomFolder(url: url)
+                    manualReportText = "已绑定目录：\(backupService.destinationDisplayName)"
+                } catch {
+                    folderError = "无法访问该目录：\(error.localizedDescription)"
+                }
+            case .failure(let error):
+                folderError = error.localizedDescription
+            }
+        }
+        .alert("目录授权失败", isPresented: Binding(
+            get: { folderError != nil },
+            set: { if !$0 { folderError = nil } }
+        )) {
+            Button("确定", role: .cancel) { folderError = nil }
+        } message: {
+            Text(folderError ?? "")
         }
     }
 }
 
-// MARK: - 二级子页：千问 API 配置
+// MARK: - 二级子页：千问 API 与高并发多节点池配置
 
-private struct QwenASRSettingsView: View {
+struct QwenASRSettingsView: View {
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
-    var onKeyChanged: (Bool) -> Void
+    var onCredentialsChanged: () -> Void
 
     @State private var apiKey = QwenASREngine.readAPIKey()
     @State private var showPlain = false
+    @State private var extraEndpoints: [QwenAPIEndpoint] = QwenASREngine.loadExtraEndpoints()
     @State private var testStatus = ""
+    @State private var isTestingPool = false
+    @State private var showBatchImport = false
+    @State private var batchKeysText = ""
+    @State private var batchRegionURL = QwenASREngine.defaultBaseURL
     @State private var showAdvanced = false
 
     var body: some View {
         Form {
-            Section("DashScope 凭证") {
+            Section("主节点凭证") {
                 HStack {
                     Text("区域预设")
                     Spacer()
                     Button("北京") {
                         queueManager.qwenBaseURL = "https://dashscope.aliyuncs.com/api/v1"
+                        onCredentialsChanged()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
                     Button("新加坡") {
                         queueManager.qwenBaseURL = "https://dashscope-intl.aliyuncs.com/api/v1"
+                        onCredentialsChanged()
                     }
                     .buttonStyle(.bordered)
                     .controlSize(.mini)
@@ -242,6 +279,9 @@ private struct QwenASRSettingsView: View {
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .keyboardType(.URL)
+                    .onChange(of: queueManager.qwenBaseURL) { _, _ in
+                        onCredentialsChanged()
+                    }
 
                 HStack {
                     Group {
@@ -255,7 +295,7 @@ private struct QwenASRSettingsView: View {
                     }
                     .onChange(of: apiKey) { _, val in
                         QwenASREngine.saveAPIKey(val)
-                        onKeyChanged(!val.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        onCredentialsChanged()
                     }
 
                     Button {
@@ -266,54 +306,298 @@ private struct QwenASRSettingsView: View {
                     }
                     .buttonStyle(.borderless)
                 }
+            }
 
-                Button("测试千问连通性") {
-                    QwenASREngine.saveAPIKey(apiKey)
-                    testStatus = "正在测试..."
-                    Task {
-                        do {
-                            try await QwenASREngine.shared.testConnectivity(
-                                baseURL: queueManager.qwenBaseURL,
-                                apiKey: apiKey,
-                                model: queueManager.qwenFlashModel
-                            )
-                            testStatus = "连接与鉴权正常"
-                        } catch {
-                            testStatus = "失败：\(error.localizedDescription)"
+            Section {
+                if extraEndpoints.isEmpty {
+                    Text("添加多个 DashScope Key 或跨地域节点，高并发切片会自动均衡分发并遇限流秒切换。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach($extraEndpoints) { $ep in
+                        NavigationLink(destination: ExtraQwenEndpointDetailView(endpoint: $ep, onSaved: {
+                            QwenASREngine.saveExtraEndpoints(extraEndpoints)
+                            onCredentialsChanged()
+                        })) {
+                            let hasKey = !QwenASREngine.readExtraAPIKey(for: ep.id)
+                                .trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(ep.name)
+                                        .font(.subheadline.weight(.medium))
+                                    Text(ep.baseURL.contains("intl") ? "新加坡节点" : "国内/自定义节点")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                Text(ep.isEnabled ? (hasKey ? "已启用" : "未填 Key") : "已停用")
+                                    .font(.caption2.weight(.medium))
+                                    .foregroundStyle(ep.isEnabled && hasKey ? AppTheme.accent : Color.secondary)
+                            }
                         }
+                    }
+                    .onDelete { indexSet in
+                        for idx in indexSet {
+                            QwenASREngine.saveExtraAPIKey("", for: extraEndpoints[idx].id)
+                        }
+                        extraEndpoints.remove(atOffsets: indexSet)
+                        QwenASREngine.saveExtraEndpoints(extraEndpoints)
+                        onCredentialsChanged()
+                    }
+                }
+
+                Button {
+                    let item = QwenAPIEndpoint(
+                        name: "备用节点 \(extraEndpoints.count + 1)",
+                        baseURL: queueManager.qwenBaseURL
+                    )
+                    extraEndpoints.append(item)
+                    QwenASREngine.saveExtraEndpoints(extraEndpoints)
+                    onCredentialsChanged()
+                } label: {
+                    Label("新增单个节点", systemImage: "plus.circle")
+                        .foregroundStyle(AppTheme.accent)
+                }
+
+                Button {
+                    batchKeysText = ""
+                    batchRegionURL = queueManager.qwenBaseURL
+                    showBatchImport = true
+                } label: {
+                    Label("批量导入多个 Key（每行一个）", systemImage: "square.stack.3d.up")
+                        .foregroundStyle(AppTheme.accent)
+                }
+
+                Button {
+                    testPoolConnectivity()
+                } label: {
+                    HStack {
+                        Text("测试全部千问节点连通性")
+                        Spacer()
+                        if isTestingPool { ProgressView().controlSize(.small) }
                     }
                 }
                 .foregroundStyle(AppTheme.accent)
+                .disabled(isTestingPool)
 
                 if !testStatus.isEmpty {
                     Text(testStatus)
                         .font(.caption)
-                        .foregroundStyle(testStatus.hasPrefix("失败") ? AppTheme.danger : AppTheme.accent)
+                        .foregroundStyle(testStatus.contains("失败") ? AppTheme.danger : AppTheme.accent)
                 }
+            } header: {
+                Text("多 API 并发池（提速与防 429 限流）")
             }
 
             Section {
+                Toggle("极速切片并发（30-45s 静音边界切分）", isOn: $queueManager.qwenFastConcurrentMode)
+
+                Picker("单 Key 并发路数", selection: $queueManager.qwenConcurrencyPerKey) {
+                    Text("6 路（稳健）").tag(6)
+                    Text("10 路（推荐 · ~1分钟）").tag(10)
+                    Text("14 路（高速）").tag(14)
+                    Text("18 路（极限）").tag(18)
+                }
+
+                Toggle("遇 429 限流自动逐级兜底", isOn: $queueManager.qwen429AutoFallback)
+
                 Toggle("开启 ITN（数字与标点规范化）", isOn: $queueManager.qwenEnableITN)
-                Toggle("开启说话人分离（长音频）", isOn: $queueManager.qwenEnableDiarization)
+
+                if !queueManager.qwenFastConcurrentMode {
+                    Toggle("开启说话人分离（仅长音频 Filetrans）", isOn: $queueManager.qwenEnableDiarization)
+                }
 
                 DisclosureGroup("模型名称高级设置", isExpanded: $showAdvanced) {
-                    TextField("Flash 模型（≤3分钟）", text: $queueManager.qwenFlashModel)
+                    TextField("Flash 并发切片模型", text: $queueManager.qwenFlashModel)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("Filetrans 模型（>3分钟）", text: $queueManager.qwenFiletransModel)
+                    TextField("Filetrans 长音频模型", text: $queueManager.qwenFiletransModel)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                 }
+            } header: {
+                Text("并发与切片策略")
+            } footer: {
+                if queueManager.qwen429AutoFallback {
+                    Text("429 兜底顺序：池内降速并秒切其余 Key → 自动转千问 Filetrans 异步通道 → 端侧苹果/TinyASR 离线兜底。")
+                }
             }
         }
-        .navigationTitle("千问 API 配置")
+        .navigationTitle("千问 API 与高并发")
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(isPresented: $showBatchImport) {
+            NavigationStack {
+                Form {
+                    Picker("所属区域", selection: $batchRegionURL) {
+                        Text("北京（国内）").tag("https://dashscope.aliyuncs.com/api/v1")
+                        Text("新加坡（国际）").tag("https://dashscope-intl.aliyuncs.com/api/v1")
+                    }
+                    Section("粘贴多个 DashScope API Key（每行一个）") {
+                        TextEditor(text: $batchKeysText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 160)
+                    }
+                }
+                .navigationTitle("批量导入 Key")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .topBarLeading) {
+                        Button("取消") { showBatchImport = false }
+                    }
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("导入") {
+                            importBatchKeys()
+                            showBatchImport = false
+                        }
+                        .fontWeight(.semibold)
+                    }
+                }
+            }
+        }
+    }
+
+    private func importBatchKeys() {
+        let lines = batchKeysText
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !lines.isEmpty else { return }
+
+        var existingKeys = Set(extraEndpoints.map { QwenASREngine.readExtraAPIKey(for: $0.id) })
+        existingKeys.insert(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
+
+        for key in lines {
+            if apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                apiKey = key
+                QwenASREngine.saveAPIKey(key)
+                existingKeys.insert(key)
+                continue
+            }
+            guard !existingKeys.contains(key) else { continue }
+            existingKeys.insert(key)
+            let ep = QwenAPIEndpoint(
+                name: "节点 \(extraEndpoints.count + 2)",
+                baseURL: batchRegionURL,
+                isEnabled: true
+            )
+            extraEndpoints.append(ep)
+            QwenASREngine.saveExtraAPIKey(key, for: ep.id)
+        }
+        QwenASREngine.saveExtraEndpoints(extraEndpoints)
+        onCredentialsChanged()
+    }
+
+    private func testPoolConnectivity() {
+        QwenASREngine.saveAPIKey(apiKey)
+        QwenASREngine.saveExtraEndpoints(extraEndpoints)
+        isTestingPool = true
+        testStatus = "正在并发校验所有启用节点..."
+        let targetModel = queueManager.qwenFlashModel
+        let primaryBase = queueManager.qwenBaseURL
+        let primaryKey = apiKey
+
+        Task {
+            do {
+                let creds = try QwenASREngine.resolvedCredentials(primaryBaseURL: primaryBase, primaryAPIKey: primaryKey)
+                var okCount = 0
+                var failMsgs: [String] = []
+                for cred in creds {
+                    do {
+                        try await QwenASREngine.shared.testConnectivity(
+                            baseURL: cred.apiBase.absoluteString,
+                            apiKey: cred.apiKey,
+                            model: targetModel
+                        )
+                        okCount += 1
+                    } catch {
+                        failMsgs.append("\(cred.label): \(error.localizedDescription)")
+                    }
+                }
+                if failMsgs.isEmpty {
+                    testStatus = "全部 \(okCount) 个节点连通正常（最大并发 \(min(okCount * queueManager.qwenConcurrencyPerKey, 32)) 路）"
+                } else {
+                    testStatus = "成功 \(okCount) 个，失败：\(failMsgs.joined(separator: "；"))"
+                }
+            } catch {
+                testStatus = "失败：\(error.localizedDescription)"
+            }
+            isTestingPool = false
+        }
+    }
+}
+
+private struct ExtraQwenEndpointDetailView: View {
+    @Binding var endpoint: QwenAPIEndpoint
+    let onSaved: () -> Void
+    @State private var keyInput = ""
+    @State private var showPlain = false
+
+    var body: some View {
+        Form {
+            Toggle("启用该节点", isOn: $endpoint.isEnabled)
+                .onChange(of: endpoint.isEnabled) { _, _ in onSaved() }
+
+            TextField("节点名称", text: $endpoint.name)
+                .onChange(of: endpoint.name) { _, _ in onSaved() }
+
+            HStack {
+                Text("区域")
+                Spacer()
+                Button("北京") {
+                    endpoint.baseURL = "https://dashscope.aliyuncs.com/api/v1"
+                    onSaved()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                Button("新加坡") {
+                    endpoint.baseURL = "https://dashscope-intl.aliyuncs.com/api/v1"
+                    onSaved()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            TextField("Base URL", text: $endpoint.baseURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+                .onChange(of: endpoint.baseURL) { _, _ in onSaved() }
+
+            HStack {
+                Group {
+                    if showPlain {
+                        TextField("DashScope API Key", text: $keyInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } else {
+                        SecureField("DashScope API Key", text: $keyInput)
+                    }
+                }
+                .onChange(of: keyInput) { _, val in
+                    QwenASREngine.saveExtraAPIKey(val, for: endpoint.id)
+                    onSaved()
+                }
+
+                Button {
+                    showPlain.toggle()
+                } label: {
+                    Image(systemName: showPlain ? "eye.slash" : "eye")
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.borderless)
+            }
+        }
+        .navigationTitle(endpoint.name)
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            keyInput = QwenASREngine.readExtraAPIKey(for: endpoint.id)
+        }
     }
 }
 
 // MARK: - 二级子页：AI 接口编辑与测试
 
-private struct AIProfileDetailView: View {
+struct AIProfileDetailView: View {
     @EnvironmentObject private var aiService: AIService
     let profileID: UUID
 
@@ -418,7 +702,7 @@ private struct AIProfileDetailView: View {
 
 // MARK: - 二级子页：离线模型管理
 
-private struct OfflineModelsDetailView: View {
+struct OfflineModelsDetailView: View {
     @EnvironmentObject private var modelManager: ModelDownloadManager
     @State private var modelSearch = ""
     @State private var showUndownloaded = true
@@ -536,7 +820,7 @@ private struct OfflineModelsDetailView: View {
     }
 }
 
-private struct AddAIProfileSheet: View {
+struct AddAIProfileSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var provider: AIProviderType = .custom
     @State private var name = ""

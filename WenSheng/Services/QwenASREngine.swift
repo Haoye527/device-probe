@@ -2,16 +2,28 @@ import Foundation
 import AVFoundation
 
 /// 阿里云百炼（DashScope）千问语音识别引擎：
-/// - `qwen-audio-3.1-asr-flash`：多模态同步接口（WAV Base64 分片提交，低延迟）
-/// - `qwen-audio-3.1-asr-flash-filetrans`：长音频异步转写接口（临时 OSS 上传 + 异步任务轮询 + 毫秒级句段时间戳）
+/// - `qwen-audio-3.1-asr-flash`：智能静音边界切片 + 多 API 池滑动窗口高并发同步转写（目标 ~1 分钟出稿）
+/// - `qwen-audio-3.1-asr-flash-filetrans`：长音频异步转写接口（临时 OSS 上传 + 异步任务轮询 + 说话人分离）
 final class QwenASREngine: @unchecked Sendable {
     static let shared = QwenASREngine()
-    private init() {}
+
+    private let highConcurrencySession: URLSession
+
+    private init() {
+        let config = URLSessionConfiguration.default
+        // 突破 iOS 默认每 Host 仅 6 条并发连接的隐形瓶颈，支持多 Key 高并发切片同时上传识别
+        config.httpMaximumConnectionsPerHost = 32
+        config.timeoutIntervalForRequest = 60
+        config.timeoutIntervalForResource = 300
+        config.waitsForConnectivity = true
+        self.highConcurrencySession = URLSession(configuration: config)
+    }
 
     static let defaultBaseURL = "https://dashscope.aliyuncs.com/api/v1"
     static let defaultFlashModel = "qwen-audio-3.1-asr-flash"
     static let defaultFiletransModel = "qwen-audio-3.1-asr-flash-filetrans"
     private static let apiKeyAccount = "qwen_dashscope_asr_apikey"
+    private static let extraEndpointsKey = "qwen_asr_extra_endpoints_v1"
 
     static func readAPIKey() -> String {
         KeychainHelper.read(for: apiKeyAccount)
@@ -19,6 +31,59 @@ final class QwenASREngine: @unchecked Sendable {
 
     static func saveAPIKey(_ key: String) {
         KeychainHelper.save(key.trimmingCharacters(in: .whitespacesAndNewlines), for: apiKeyAccount)
+    }
+
+    static func loadExtraEndpoints() -> [QwenAPIEndpoint] {
+        guard let data = UserDefaults.standard.data(forKey: extraEndpointsKey),
+              let decoded = try? JSONDecoder().decode([QwenAPIEndpoint].self, from: data) else {
+            return []
+        }
+        return decoded
+    }
+
+    static func saveExtraEndpoints(_ endpoints: [QwenAPIEndpoint]) {
+        if let encoded = try? JSONEncoder().encode(endpoints) {
+            UserDefaults.standard.set(encoded, forKey: extraEndpointsKey)
+        }
+    }
+
+    static func readExtraAPIKey(for id: UUID) -> String {
+        KeychainHelper.read(for: "qwen_extra_\(id.uuidString)")
+    }
+
+    static func saveExtraAPIKey(_ key: String, for id: UUID) {
+        KeychainHelper.save(key.trimmingCharacters(in: .whitespacesAndNewlines), for: "qwen_extra_\(id.uuidString)")
+    }
+
+    struct ResolvedCredential: Sendable {
+        let label: String
+        let apiBase: URL
+        let apiKey: String
+    }
+
+    static func resolvedCredentials(primaryBaseURL: String, primaryAPIKey: String) throws -> [ResolvedCredential] {
+        var list: [ResolvedCredential] = []
+        var dedup = Set<String>()
+
+        func appendIfValid(label: String, rawBase: String, rawKey: String) {
+            let trimmedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedKey.isEmpty,
+                  let base = try? normalizedAPIV1Base(rawBase) else { return }
+            let dedupKey = "\(base.absoluteString)|\(trimmedKey)"
+            guard !dedup.contains(dedupKey) else { return }
+            dedup.insert(dedupKey)
+            list.append(ResolvedCredential(label: label, apiBase: base, apiKey: trimmedKey))
+        }
+
+        appendIfValid(label: "主节点", rawBase: primaryBaseURL, rawKey: primaryAPIKey)
+        for ep in loadExtraEndpoints() where ep.isEnabled {
+            appendIfValid(label: ep.name, rawBase: ep.baseURL, rawKey: readExtraAPIKey(for: ep.id))
+        }
+        guard !list.isEmpty else {
+            throw NSError(domain: "QwenASR", code: 401,
+                          userInfo: [NSLocalizedDescriptionKey: "请先在设置中配置至少一个千问 ASR（DashScope）API Key"])
+        }
+        return list
     }
 
     /// 归一化 DashScope API v1 根地址，支持北京/新加坡/专属 Workspace 域名及带尾斜杠地址。
@@ -57,39 +122,77 @@ final class QwenASREngine: @unchecked Sendable {
         baseURL: String,
         apiKey: String,
         model: String,
+        fallbackFiletransModel: String? = nil,
+        allow429FallbackToFiletrans: Bool = true,
         enableITN: Bool = true,
         enableDiarization: Bool = true,
+        concurrencyPerKey: Int = 10,
+        expectedDuration: TimeInterval = 0,
+        onProgress: (@MainActor (Double) -> Void)? = nil,
         onTaskIDCreated: (@MainActor (String) -> Void)? = nil
-    ) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?) {
-        let trimmedKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmedKey.isEmpty else {
-            throw NSError(domain: "QwenASR", code: 401,
-                          userInfo: [NSLocalizedDescriptionKey: "请先在设置中配置千问 ASR（DashScope）API Key"])
-        }
-        let apiBase = try Self.normalizedAPIV1Base(baseURL)
+    ) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?, fallbackLabel: String?) {
+        let credentials = try Self.resolvedCredentials(primaryBaseURL: baseURL, primaryAPIKey: apiKey)
+        let primary = credentials[0]
         let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveModel = trimmedModel.isEmpty ? (useFiletrans ? Self.defaultFiletransModel : Self.defaultFlashModel) : trimmedModel
 
         if useFiletrans {
-            return try await transcribeFiletrans(
+            let res = try await transcribeFiletrans(
                 audioURL: audioURL,
                 languageCode: languageCode,
-                apiBase: apiBase,
-                apiKey: trimmedKey,
+                apiBase: primary.apiBase,
+                apiKey: primary.apiKey,
                 model: effectiveModel,
                 enableITN: enableITN,
                 enableDiarization: enableDiarization,
                 onTaskIDCreated: onTaskIDCreated
             )
+            return (res.segments, res.detectedLanguage, nil)
         } else {
-            return try await transcribeFlash(
-                audioURL: audioURL,
-                languageCode: languageCode,
-                apiBase: apiBase,
-                apiKey: trimmedKey,
-                model: effectiveModel,
-                enableITN: enableITN
-            )
+            do {
+                let res = try await transcribeFlashConcurrent(
+                    audioURL: audioURL,
+                    languageCode: languageCode,
+                    credentials: credentials,
+                    model: effectiveModel,
+                    enableITN: enableITN,
+                    concurrencyPerKey: max(4, min(concurrencyPerKey, 18)),
+                    expectedDuration: expectedDuration,
+                    onProgress: onProgress
+                )
+                return (res.segments, res.detectedLanguage, nil)
+            } catch {
+                let nsErr = error as NSError
+                guard allow429FallbackToFiletrans, nsErr.code == 429 else {
+                    throw error
+                }
+                // 429 二级兜底：Flash 并发切片全池均触及限流时，自动切换 Filetrans 单任务异步通道（只提交 1 次请求）
+                let ftModelClean = (fallbackFiletransModel ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                let ftModel = ftModelClean.isEmpty ? Self.defaultFiletransModel : ftModelClean
+                var lastFTError: Error = error
+                for cred in credentials {
+                    try Task.checkCancellation()
+                    do {
+                        let res = try await transcribeFiletrans(
+                            audioURL: audioURL,
+                            languageCode: languageCode,
+                            apiBase: cred.apiBase,
+                            apiKey: cred.apiKey,
+                            model: ftModel,
+                            enableITN: enableITN,
+                            enableDiarization: enableDiarization,
+                            onTaskIDCreated: onTaskIDCreated
+                        )
+                        return (res.segments, res.detectedLanguage, "千问异步(429兜底)")
+                    } catch {
+                        lastFTError = error
+                        if (error as NSError).code != 429 {
+                            throw error
+                        }
+                    }
+                }
+                throw lastFTError
+            }
         }
     }
 
@@ -141,7 +244,7 @@ final class QwenASREngine: @unchecked Sendable {
         )
     }
 
-    // MARK: - 模式 1：qwen-audio-3.1-asr-flash（90 秒 WAV 分片并发同步转写，提速 5x+）
+    // MARK: - 模式 1：智能静音切片 + 多 API 池滑动窗口高并发（目标 ~1 分钟出稿）
 
     private struct FlashChunkJob: Sendable {
         let index: Int
@@ -158,86 +261,250 @@ final class QwenASREngine: @unchecked Sendable {
         let detectedLanguage: String?
     }
 
-    private func transcribeFlash(
+    /// 多 API 池调度器：按最低在途数均衡分配，遇 429/5xx 触发 AIMD 自适应降速 + 单节点冷却并无缝切换其他 Key 重试。
+    private actor EndpointPool {
+        struct SlotState {
+            let credential: ResolvedCredential
+            var inFlight: Int = 0
+            var cooldownUntil: Date? = nil
+            var failures: Int = 0
+        }
+
+        private var slots: [SlotState]
+        private let maxWorkerCeiling: Int
+        private var dynamicConcurrentLimit: Int
+        private var totalInFlight: Int = 0
+        private var consecutiveSuccesses: Int = 0
+
+        init(credentials: [ResolvedCredential], initialLimit: Int) {
+            self.slots = credentials.map { SlotState(credential: $0) }
+            self.maxWorkerCeiling = max(2, initialLimit)
+            self.dynamicConcurrentLimit = max(2, initialLimit)
+        }
+
+        var count: Int { slots.count }
+
+        func acquire() async -> (index: Int, credential: ResolvedCredential) {
+            while true {
+                let now = Date()
+                if totalInFlight < dynamicConcurrentLimit {
+                    let healthyIndices = slots.indices.filter { idx in
+                        if let until = slots[idx].cooldownUntil, until > now {
+                            return false
+                        }
+                        return true
+                    }
+                    if let chosen = healthyIndices.min(by: { slots[$0].inFlight < slots[$1].inFlight }) {
+                        slots[chosen].inFlight += 1
+                        totalInFlight += 1
+                        return (chosen, slots[chosen].credential)
+                    }
+                }
+                let earliest = slots.compactMap { $0.cooldownUntil }.min() ?? now.addingTimeInterval(0.35)
+                let waitSeconds = min(max(earliest.timeIntervalSince(now), 0.12), 2.5)
+                try? await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
+            }
+        }
+
+        func releaseSuccess(index: Int) {
+            totalInFlight = max(0, totalInFlight - 1)
+            guard slots.indices.contains(index) else { return }
+            slots[index].inFlight = max(0, slots[index].inFlight - 1)
+            slots[index].failures = 0
+            slots[index].cooldownUntil = nil
+
+            consecutiveSuccesses += 1
+            if consecutiveSuccesses >= 8 && dynamicConcurrentLimit < maxWorkerCeiling {
+                dynamicConcurrentLimit += 1
+                consecutiveSuccesses = 0
+            }
+        }
+
+        func releaseFailure(index: Int, statusCode: Int, retryAfter: TimeInterval? = nil) {
+            totalInFlight = max(0, totalInFlight - 1)
+            guard slots.indices.contains(index) else { return }
+            slots[index].inFlight = max(0, slots[index].inFlight - 1)
+            slots[index].failures += 1
+
+            let delay: TimeInterval
+            if statusCode == 401 || statusCode == 403 {
+                delay = 120.0
+            } else if statusCode == 429 {
+                // AIMD 遇 429 立即减半并发上限，防止全部协程同时惊群撞限流
+                consecutiveSuccesses = 0
+                dynamicConcurrentLimit = max(2, dynamicConcurrentLimit / 2)
+                let expDelay = min(1.5 * pow(2.0, Double(min(slots[index].failures - 1, 3))), 12.0)
+                delay = min(max(retryAfter ?? 0, expDelay), 20.0)
+            } else {
+                delay = min(0.8 * Double(slots[index].failures), 4.0)
+            }
+            slots[index].cooldownUntil = Date().addingTimeInterval(delay)
+        }
+    }
+
+    /// 流式静音边界切片器：按 1 秒帧流式读取，在 30s~45s 窗口内寻找最低能量停顿点切分，跳过纯静音并控制内存占用。
+    private actor SliceFeeder {
+        private let reader: TinyASRBridge.PCMWindowReader
+        private let oneSecondSamples = 16000
+        private let minSliceSeconds = 30
+        private let maxSliceSeconds = 45
+        private var nextChunkIndex = 0
+        private var nextChunkStartSample = 0
+        private var totalSamplesRead = 0
+        private var overflowSamples: [Float] = []
+        private var reachedEOF = false
+        private var processedSeconds: Double = 0
+
+        init(reader: TinyASRBridge.PCMWindowReader) {
+            self.reader = reader
+        }
+
+        func stats() -> (totalDuration: Double, processedSeconds: Double) {
+            (Double(totalSamplesRead) / 16000.0, processedSeconds)
+        }
+
+        func addProcessed(seconds: Double) {
+            processedSeconds += seconds
+        }
+
+        func nextJob() async -> FlashChunkJob? {
+            while !reachedEOF || !overflowSamples.isEmpty {
+                var buffer: [Float] = []
+                buffer.reserveCapacity(maxSliceSeconds * oneSecondSamples)
+                if !overflowSamples.isEmpty {
+                    buffer.append(contentsOf: overflowSamples)
+                    overflowSamples.removeAll(keepingCapacity: true)
+                }
+
+                let startSample = nextChunkStartSample
+                var quietestSplitSamples: Int?
+                var quietestRMS: Float = .greatestFiniteMagnitude
+                var hitDeepSilence = false
+
+                while buffer.count < maxSliceSeconds * oneSecondSamples {
+                    if reachedEOF { break }
+                    let frame = await Task.detached(priority: .userInitiated) {
+                        self.reader.nextWindow(maxSamples: self.oneSecondSamples)
+                    }.value
+
+                    guard let frame, !frame.isEmpty else {
+                        reachedEOF = true
+                        break
+                    }
+
+                    buffer.append(contentsOf: frame)
+                    totalSamplesRead += frame.count
+
+                    if buffer.count >= minSliceSeconds * oneSecondSamples {
+                        let frameRMS = QwenASREngine.rms(frame)
+                        if frameRMS < 0.0045 {
+                            hitDeepSilence = true
+                            break
+                        }
+                        if frameRMS < quietestRMS {
+                            quietestRMS = frameRMS
+                            quietestSplitSamples = buffer.count
+                        }
+                    }
+                }
+
+                guard !buffer.isEmpty else { return nil }
+
+                let currentSlice: [Float]
+                if !hitDeepSilence, !reachedEOF,
+                   let splitAt = quietestSplitSamples,
+                   splitAt >= minSliceSeconds * oneSecondSamples,
+                   splitAt < buffer.count {
+                    currentSlice = Array(buffer[..<splitAt])
+                    overflowSamples = Array(buffer[splitAt...])
+                } else {
+                    currentSlice = buffer
+                }
+
+                nextChunkStartSample += currentSlice.count
+                let startTime = Double(startSample) / 16000.0
+                let endTime = Double(startSample + currentSlice.count) / 16000.0
+                var enhanced = currentSlice
+                TinyASRBridge.enhanceSpeechPCM(&enhanced, maxGain: 4.5)
+
+                guard QwenASREngine.rms(enhanced) >= 0.0018 else {
+                    processedSeconds += (endTime - startTime)
+                    continue
+                }
+
+                let idx = nextChunkIndex
+                nextChunkIndex += 1
+                let wav = QwenASREngine.encodeWAV16kMono(samples: enhanced)
+                return FlashChunkJob(index: idx, startTime: startTime, endTime: endTime, wavData: wav)
+            }
+            return nil
+        }
+    }
+
+    private func transcribeFlashConcurrent(
         audioURL: URL,
         languageCode: String,
-        apiBase: URL,
-        apiKey: String,
+        credentials: [ResolvedCredential],
         model: String,
-        enableITN: Bool
+        enableITN: Bool,
+        concurrencyPerKey: Int,
+        expectedDuration: TimeInterval,
+        onProgress: (@MainActor (Double) -> Void)?
     ) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?) {
         guard let reader = TinyASRBridge.PCMWindowReader(url: audioURL) else {
             throw NSError(domain: "QwenASR", code: -2,
                           userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
         }
 
-        let chunkSamples = 90 * 16000 // 每片 90 秒（~2.88MB WAV），并发窗口上限 5 路
-        let maxConcurrency = 5
-        var chunkResults: [FlashChunkResult] = []
-        var pendingBatch: [FlashChunkJob] = []
-        var chunkIndex = 0
-        var totalSamples = 0
+        let workerCount = min(max(credentials.count * concurrencyPerKey, 6), 32)
+        let pool = EndpointPool(credentials: credentials, initialLimit: workerCount)
+        let feeder = SliceFeeder(reader: reader)
+        let engine = self
 
-        func flushBatch(_ jobs: [FlashChunkJob]) async throws {
-            guard !jobs.isEmpty else { return }
-            let engine = self
-            let waveResults = try await withThrowingTaskGroup(of: FlashChunkResult.self) { group in
-                for job in jobs {
-                    group.addTask {
-                        let res = try await engine.callMultimodalASR(
+        let chunkResults: [FlashChunkResult] = try await withThrowingTaskGroup(of: [FlashChunkResult].self) { group in
+            for _ in 0..<workerCount {
+                group.addTask {
+                    var localResults: [FlashChunkResult] = []
+                    while let job = await feeder.nextJob() {
+                        try Task.checkCancellation()
+                        let res = try await engine.callMultimodalASRWithFailover(
                             wavData: job.wavData,
                             languageCode: languageCode,
-                            apiBase: apiBase,
-                            apiKey: apiKey,
+                            pool: pool,
                             model: model,
                             enableITN: enableITN
                         )
-                        return FlashChunkResult(
+                        localResults.append(FlashChunkResult(
                             index: job.index,
                             startTime: job.startTime,
                             endTime: job.endTime,
                             text: res.text,
                             detectedLanguage: res.detectedLanguage
-                        )
+                        ))
+                        await feeder.addProcessed(seconds: job.endTime - job.startTime)
+                        if let onProgress {
+                            let st = await feeder.stats()
+                            let denom = max(expectedDuration, st.totalDuration, 1.0)
+                            let frac = min(max(st.processedSeconds / denom, 0.02), 0.99)
+                            await onProgress(frac)
+                        }
                     }
-                }
-                var collected: [FlashChunkResult] = []
-                collected.reserveCapacity(jobs.count)
-                for try await item in group {
-                    collected.append(item)
-                }
-                return collected
-            }
-            chunkResults.append(contentsOf: waveResults)
-        }
-
-        while let rawSlice = await Task.detached(priority: .userInitiated, operation: {
-            reader.nextWindow(maxSamples: chunkSamples)
-        }).value {
-            var slice = rawSlice
-            let startTime = Double(totalSamples) / 16000.0
-            totalSamples += slice.count
-            let endTime = Double(totalSamples) / 16000.0
-            TinyASRBridge.enhanceSpeechPCM(&slice, maxGain: 4.5)
-
-            if Self.rms(slice) >= 0.002 {
-                let wav = Self.encodeWAV16kMono(samples: slice)
-                pendingBatch.append(FlashChunkJob(index: chunkIndex, startTime: startTime, endTime: endTime, wavData: wav))
-                chunkIndex += 1
-                if pendingBatch.count >= maxConcurrency {
-                    let batch = pendingBatch
-                    pendingBatch.removeAll(keepingCapacity: true)
-                    try await flushBatch(batch)
+                    return localResults
                 }
             }
-        }
-        try await flushBatch(pendingBatch)
 
-        guard totalSamples > 0 else {
+            var merged: [FlashChunkResult] = []
+            for try await workerBatch in group {
+                merged.append(contentsOf: workerBatch)
+            }
+            return merged
+        }
+
+        let finalStats = await feeder.stats()
+        guard finalStats.totalDuration > 0 else {
             throw NSError(domain: "QwenASR", code: -2,
                           userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
         }
-        let totalDuration = Double(totalSamples) / 16000.0
 
         var segments: [TranscriptSegment] = []
         var detectedLang: String?
@@ -249,9 +516,51 @@ final class QwenASREngine: @unchecked Sendable {
         }
 
         if segments.isEmpty {
-            return ([TranscriptSegment(startTime: 0, endTime: totalDuration, text: "（未识别到语音）")], detectedLang)
+            return ([TranscriptSegment(startTime: 0, endTime: finalStats.totalDuration, text: "（未识别到语音）")], detectedLang)
         }
         return (segments, detectedLang)
+    }
+
+    private func callMultimodalASRWithFailover(
+        wavData: Data,
+        languageCode: String,
+        pool: EndpointPool,
+        model: String,
+        enableITN: Bool
+    ) async throws -> (text: String, detectedLanguage: String?) {
+        let maxAttempts = max(6, await pool.count * 2 + 2)
+        var lastError: Error?
+
+        for attempt in 0..<maxAttempts {
+            try Task.checkCancellation()
+            let slot = await pool.acquire()
+            do {
+                let res = try await callMultimodalASR(
+                    wavData: wavData,
+                    languageCode: languageCode,
+                    apiBase: slot.credential.apiBase,
+                    apiKey: slot.credential.apiKey,
+                    model: model,
+                    enableITN: enableITN
+                )
+                await pool.releaseSuccess(index: slot.index)
+                return res
+            } catch {
+                let nsErr = error as NSError
+                let retryAfter = nsErr.userInfo["RetryAfterSeconds"] as? TimeInterval
+                await pool.releaseFailure(index: slot.index, statusCode: nsErr.code, retryAfter: retryAfter)
+                lastError = error
+                // 400 参数错误直接抛出，不盲目重试
+                if nsErr.code == 400 {
+                    throw error
+                }
+                if attempt < maxAttempts - 1 {
+                    let baseWait = nsErr.code == 429 ? UInt64.random(in: 350...900) : UInt64.random(in: 120...380)
+                    try? await Task.sleep(nanoseconds: baseWait * 1_000_000)
+                }
+            }
+        }
+        throw lastError ?? NSError(domain: "QwenASR", code: -1, userInfo: [NSLocalizedDescriptionKey: "千问高并发请求失败"])
     }
 
     private func callMultimodalASR(
@@ -329,8 +638,10 @@ final class QwenASREngine: @unchecked Sendable {
         }
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await URLSession.shared.data(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, response) = try await highConcurrencySession.data(for: req)
+        let httpResp = response as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? 0
+        let retryAfter = Self.parseRetryAfter(httpResp)
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 
         if (200..<300).contains(status), let json {
@@ -367,11 +678,11 @@ final class QwenASREngine: @unchecked Sendable {
                 // 连通性测试发送 0.25s 静音时，部分版本只返回空 sentence/usage，也视作鉴权与格式通过
                 extracted = ""
             } else {
-                throw Self.dashScopeError(status: status, data: data, json: json)
+                throw Self.dashScopeError(status: status, data: data, json: json, retryAfter: retryAfter)
             }
             return (extracted.trimmingCharacters(in: .whitespacesAndNewlines), detected)
         }
-        throw Self.dashScopeError(status: status, data: data, json: json)
+        throw Self.dashScopeError(status: status, data: data, json: json, retryAfter: retryAfter)
     }
 
     // MARK: - 模式 2：qwen-audio-3.1-asr-flash-filetrans（临时 OSS 上传 + 异步任务轮询）
@@ -457,8 +768,10 @@ final class QwenASREngine: @unchecked Sendable {
         req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
 
-        let (data, response) = try await URLSession.shared.data(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, response) = try await highConcurrencySession.data(for: req)
+        let httpResp = response as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? 0
+        let retryAfter = Self.parseRetryAfter(httpResp)
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 
         guard (200..<300).contains(status),
@@ -581,8 +894,10 @@ final class QwenASREngine: @unchecked Sendable {
         ]
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
-        let (data, response) = try await URLSession.shared.data(for: req)
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+        let (data, response) = try await highConcurrencySession.data(for: req)
+        let httpResp = response as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? 0
+        let retryAfter = Self.parseRetryAfter(httpResp)
         let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 
         if (200..<300).contains(status),
@@ -603,7 +918,7 @@ final class QwenASREngine: @unchecked Sendable {
             req.httpMethod = "GET"
             req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
 
-            let (data, response) = try await URLSession.shared.data(for: req)
+            let (data, response) = try await highConcurrencySession.data(for: req)
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
 
@@ -814,13 +1129,24 @@ final class QwenASREngine: @unchecked Sendable {
         }
     }
 
-    private static func dashScopeError(status: Int, data: Data, json: [String: Any]?) -> NSError {
+    private static func parseRetryAfter(_ response: HTTPURLResponse?) -> TimeInterval? {
+        guard let raw = response?.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let seconds = TimeInterval(raw), seconds > 0 else {
+            return nil
+        }
+        return seconds
+    }
+
+    private static func dashScopeError(status: Int, data: Data, json: [String: Any]?, retryAfter: TimeInterval? = nil) -> NSError {
         let code = (json?["code"] as? String) ?? ""
         let message = (json?["message"] as? String)
             ?? (String(data: data.prefix(300), encoding: .utf8) ?? "无返回内容")
         let prefix = status > 0 ? "DashScope HTTP \(status)" : "DashScope 请求异常"
         let codePart = code.isEmpty ? "" : " [\(code)]"
-        return NSError(domain: "QwenASR", code: status,
-                       userInfo: [NSLocalizedDescriptionKey: "\(prefix)\(codePart)：\(message)"])
+        var info: [String: Any] = [NSLocalizedDescriptionKey: "\(prefix)\(codePart)：\(message)"]
+        if let retryAfter {
+            info["RetryAfterSeconds"] = retryAfter
+        }
+        return NSError(domain: "QwenASR", code: status, userInfo: info)
     }
 }

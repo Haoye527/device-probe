@@ -43,6 +43,15 @@ final class TranscriptionQueueManager: ObservableObject {
     @Published var qwenEnableDiarization: Bool {
         didSet { UserDefaults.standard.set(qwenEnableDiarization, forKey: "qwen_asr_diarization") }
     }
+    @Published var qwenFastConcurrentMode: Bool {
+        didSet { UserDefaults.standard.set(qwenFastConcurrentMode, forKey: "qwen_asr_fast_concurrent") }
+    }
+    @Published var qwenConcurrencyPerKey: Int {
+        didSet { UserDefaults.standard.set(qwenConcurrencyPerKey, forKey: "qwen_asr_concurrency_per_key") }
+    }
+    @Published var qwen429AutoFallback: Bool {
+        didSet { UserDefaults.standard.set(qwen429AutoFallback, forKey: "qwen_asr_429_auto_fallback") }
+    }
 
     weak var aiService: AIService?
 
@@ -76,6 +85,18 @@ final class TranscriptionQueueManager: ObservableObject {
             self.qwenEnableDiarization = true
         } else {
             self.qwenEnableDiarization = UserDefaults.standard.bool(forKey: "qwen_asr_diarization")
+        }
+        if UserDefaults.standard.object(forKey: "qwen_asr_fast_concurrent") == nil {
+            self.qwenFastConcurrentMode = true
+        } else {
+            self.qwenFastConcurrentMode = UserDefaults.standard.bool(forKey: "qwen_asr_fast_concurrent")
+        }
+        let savedConc = UserDefaults.standard.integer(forKey: "qwen_asr_concurrency_per_key")
+        self.qwenConcurrencyPerKey = savedConc > 0 ? savedConc : 10
+        if UserDefaults.standard.object(forKey: "qwen_asr_429_auto_fallback") == nil {
+            self.qwen429AutoFallback = true
+        } else {
+            self.qwen429AutoFallback = UserDefaults.standard.bool(forKey: "qwen_asr_429_auto_fallback")
         }
     }
 
@@ -327,13 +348,14 @@ final class TranscriptionQueueManager: ObservableObject {
                             languageCode: item.languageCode
                         )
                     case .qwenASR:
-                        // 根据录音时长自动优选：> 3 分钟走 Filetrans 云端长音频一次异步识别；<= 3 分钟走 Flash 快速直出
-                        let preferFiletrans = item.duration > 180
+                        // 极速并发模式默认启用：全时长走 30-45s 静音切片 + 多 API 池高并发（约 1 分钟出稿）；
+                        // 关闭极速并发且录音 > 3 分钟时走 Filetrans 云端长音频异步识别（支持说话人分离）。
+                        let preferFiletrans = !qwenFastConcurrentMode && item.duration > 180
                         if preferFiletrans {
                             usedEngineName = "千问长音频"
                             let baseAtSubmit = qwenBaseURL
                             let modelAtSubmit = qwenFiletransModel
-                            result = try await QwenASREngine.shared.transcribe(
+                            let qwenRes = try await QwenASREngine.shared.transcribe(
                                 audioURL: url,
                                 languageCode: item.languageCode,
                                 useFiletrans: true,
@@ -349,20 +371,48 @@ final class TranscriptionQueueManager: ObservableObject {
                                     try? item.modelContext?.save()
                                 }
                             )
+                            result = (qwenRes.segments, qwenRes.detectedLanguage)
                             item.activeQwenTaskID = ""
                             item.activeQwenBaseURL = ""
                             item.activeQwenModel = ""
                         } else {
-                            usedEngineName = "千问 Flash"
-                            result = try await QwenASREngine.shared.transcribe(
-                                audioURL: url,
-                                languageCode: item.languageCode,
-                                useFiletrans: false,
-                                baseURL: qwenBaseURL,
-                                apiKey: QwenASREngine.readAPIKey(),
-                                model: qwenFlashModel,
-                                enableITN: qwenEnableITN
-                            )
+                            usedEngineName = "千问极速并发"
+                            do {
+                                let qwenRes = try await QwenASREngine.shared.transcribe(
+                                    audioURL: url,
+                                    languageCode: item.languageCode,
+                                    useFiletrans: false,
+                                    baseURL: qwenBaseURL,
+                                    apiKey: QwenASREngine.readAPIKey(),
+                                    model: qwenFlashModel,
+                                    fallbackFiletransModel: qwenFiletransModel,
+                                    allow429FallbackToFiletrans: qwen429AutoFallback,
+                                    enableITN: qwenEnableITN,
+                                    enableDiarization: qwenEnableDiarization,
+                                    concurrencyPerKey: qwenConcurrencyPerKey,
+                                    expectedDuration: item.duration,
+                                    onProgress: { [weak self] frac in
+                                        self?.progress = 0.20 + frac * 0.65
+                                    }
+                                )
+                                result = (qwenRes.segments, qwenRes.detectedLanguage)
+                                if let fb = qwenRes.fallbackLabel {
+                                    usedEngineName = fb
+                                }
+                            } catch {
+                                let nsErr = error as NSError
+                                // 429 三级终极兜底：千问 Flash 与 Filetrans 均被限流时，自动切至本机端侧引擎（苹果系统 / TinyASR）
+                                guard qwen429AutoFallback, nsErr.domain == "QwenASR", nsErr.code == 429 else {
+                                    throw error
+                                }
+                                let localRes = try await fallbackLocalASR(
+                                    item: item,
+                                    audioURL: url,
+                                    modelManager: modelManager
+                                )
+                                result = (localRes.segments, localRes.detectedLanguage)
+                                usedEngineName = localRes.engineName
+                            }
                         }
                     }
                 }
@@ -410,6 +460,44 @@ final class TranscriptionQueueManager: ObservableObject {
             try? item.modelContext?.save()
             finishCurrentItem(item, modelManager: modelManager)
         }
+    }
+
+    private func fallbackLocalASR(
+        item: RecordingItem,
+        audioURL: URL,
+        modelManager: ModelDownloadManager
+    ) async throws -> (segments: [TranscriptSegment], detectedLanguage: String?, engineName: String) {
+        // 优先使用苹果系统引擎（无需额外下载包），失败后再尝试本机已缓存的 TinyASR 离线模型
+        do {
+            let appleRes = try await AppleSpeechEngine.shared.transcribe(
+                audioURL: audioURL,
+                languageCode: item.languageCode
+            )
+            return (appleRes.segments, appleRes.detectedLanguage, "苹果系统(429兜底)")
+        } catch {
+            let canUseTinyASR = hasLocalTinyASRModels(for: item.languageCode, modelManager: modelManager)
+            if canUseTinyASR {
+                let tinyRes = try await TinyASRBridge.shared.transcribe(
+                    audioURL: audioURL,
+                    languageCode: item.languageCode,
+                    modelDirectory: modelManager.modelsDirectory,
+                    highAccuracyBeam: highAccuracyBeam
+                )
+                return (tinyRes.segments, tinyRes.detectedLanguage, "TinyASR(429兜底)")
+            }
+            throw error
+        }
+    }
+
+    private func hasLocalTinyASRModels(for languageCode: String, modelManager: ModelDownloadManager) -> Bool {
+        guard modelManager.isDownloaded(.vad) else { return false }
+        if languageCode == "auto" {
+            return OfflineModelID.languagePacks.contains { modelManager.isDownloaded($0) }
+        }
+        if let pack = OfflineModelID.pack(forLanguageCode: languageCode) {
+            return modelManager.isDownloaded(pack)
+        }
+        return OfflineModelID.languagePacks.contains { modelManager.isDownloaded($0) }
     }
 
     private func beginBackgroundKeepAlive() {

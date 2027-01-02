@@ -4,16 +4,19 @@ import UniformTypeIdentifiers
 
 struct MainTabView: View {
     @Environment(\.modelContext) private var modelContext
+    @Environment(\.scenePhase) private var scenePhase
     @EnvironmentObject private var recorder: AudioRecorderService
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
     @EnvironmentObject private var modelManager: ModelDownloadManager
     @EnvironmentObject private var aiService: AIService
+    @EnvironmentObject private var backupService: BackupService
     @Query(sort: \RecordingItem.createdAt, order: .reverse) private var allRecordings: [RecordingItem]
 
     @State private var selectedTab = 0
     @State private var showDrawer = false
     @State private var showDrawerImporter = false
     @State private var showTrashSheet = false
+    @State private var timelineJumpFilter: TimelineDateFilter?
     @State private var externalImportError: String?
 
     private var activeRecordings: [RecordingItem] {
@@ -36,26 +39,31 @@ struct MainTabView: View {
                         },
                         onRecordingCompleted: {
                             selectedTab = 1
+                            Task {
+                                await backupService.runDailyAutoBackupIfNeeded(
+                                    modelContext: modelContext,
+                                    forceTodayIncremental: true
+                                )
+                            }
                         }
                     )
                     .tabItem { Label("录音", systemImage: "mic.fill") }
                     .tag(0)
 
-                    RecordingsListView()
+                    RecordingsListView(jumpFilter: $timelineJumpFilter)
                         .tabItem { Label("时间线", systemImage: "calendar.day.timeline.left") }
                         .tag(1)
 
-                    ReviewView()
-                        .tabItem { Label("回顾", systemImage: "text.book.closed") }
-                        .tag(2)
+                    ReviewView(onViewDayInTimeline: { date in
+                        timelineJumpFilter = TimelineDateFilter(date: date, hour: nil)
+                        selectedTab = 1
+                    })
+                    .tabItem { Label("回顾", systemImage: "text.book.closed") }
+                    .tag(2)
 
                     InsightsView()
                         .tabItem { Label("洞察", systemImage: "sparkles") }
                         .tag(3)
-
-                    SettingsView()
-                        .tabItem { Label("设置", systemImage: "gearshape") }
-                        .tag(4)
                 }
                 .tint(AppTheme.ink)
                 .gesture(
@@ -88,7 +96,9 @@ struct MainTabView: View {
                                 },
                                 onOpenSettings: {
                                     queueManager.dismissFailureBanner()
-                                    selectedTab = 4
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                        showDrawer = true
+                                    }
                                 },
                                 onDismiss: {
                                     queueManager.dismissFailureBanner()
@@ -107,54 +117,67 @@ struct MainTabView: View {
                 }
             }
 
-            // 覆盖式左侧抽屉（不右推主界面，绝不裁切右侧内容）
+            // 全屏个人与设置页（覆盖主界面，零留边）
             if showDrawer {
-                Color.black.opacity(0.32)
-                    .ignoresSafeArea()
-                    .onTapGesture {
+                SideDrawerView(
+                    activeRecordings: activeRecordings,
+                    deletedCount: deletedCount,
+                    onClose: {
                         withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
                             showDrawer = false
                         }
-                    }
-                    .transition(.opacity)
-                    .zIndex(1)
-
-                GeometryReader { geo in
-                    let drawerWidth = min(geo.size.width * 0.78, 326)
-                    SideDrawerView(
-                        activeRecordings: activeRecordings,
-                        deletedCount: deletedCount,
-                        onClose: {
-                            withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
-                                showDrawer = false
-                            }
-                        },
-                        onImportAudio: {
-                            showDrawerImporter = true
-                        },
-                        onOpenTrash: {
-                            showTrashSheet = true
+                    },
+                    onImportAudio: {
+                        showDrawerImporter = true
+                    },
+                    onOpenTrash: {
+                        showTrashSheet = true
+                    },
+                    onJumpToDateHour: { date, hour in
+                        timelineJumpFilter = TimelineDateFilter(date: date, hour: hour)
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                            showDrawer = false
                         }
-                    )
-                    .frame(width: drawerWidth)
-                    .shadow(color: .black.opacity(0.18), radius: 14, x: 4)
-                    .gesture(
-                        DragGesture(minimumDistance: 20)
-                            .onEnded { value in
-                                if value.translation.width < -48 {
-                                    withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
-                                        showDrawer = false
-                                    }
+                        selectedTab = 1
+                    }
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .gesture(
+                    DragGesture(minimumDistance: 28)
+                        .onEnded { value in
+                            if value.translation.width < -64, abs(value.translation.height) < 50 {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                                    showDrawer = false
                                 }
                             }
-                    )
-                }
+                        }
+                )
                 .transition(.move(edge: .leading))
                 .zIndex(2)
             }
         }
         .onAppear {
             queueManager.aiService = aiService
+            Task {
+                await backupService.runDailyAutoBackupIfNeeded(modelContext: modelContext)
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase == .active {
+                Task {
+                    await backupService.runDailyAutoBackupIfNeeded(modelContext: modelContext)
+                }
+            }
+        }
+        .onChange(of: queueManager.isBusy) { oldBusy, newBusy in
+            if oldBusy && !newBusy {
+                Task {
+                    await backupService.runDailyAutoBackupIfNeeded(
+                        modelContext: modelContext,
+                        forceTodayIncremental: true
+                    )
+                }
+            }
         }
         .fileImporter(
             isPresented: $showDrawerImporter,

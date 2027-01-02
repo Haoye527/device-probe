@@ -4,6 +4,8 @@ import UIKit
 
 /// 「回顾」页：按日期展示「当日概览」卡片、分类总结卡（如工作信息总结）、当日手记与快速刷新/复制。
 struct ReviewView: View {
+    var onViewDayInTimeline: ((Date) -> Void)? = nil
+
     private enum DisplayFilter: String, CaseIterable, Identifiable {
         case all = "全部"
         case summaryOnly = "仅概览与总结"
@@ -27,6 +29,7 @@ struct ReviewView: View {
     @State private var showNoteSheet = false
     @State private var editingNote: DailyJournalNote?
     @State private var noteDraft = ""
+    @State private var showDayRecordings = false
 
     private static let topDateFormatter: DateFormatter = {
         let f = DateFormatter()
@@ -278,11 +281,7 @@ struct ReviewView: View {
                 }
                 .padding(.vertical, 6)
             } else if let review = currentReview, !review.overviewMarkdown.isEmpty {
-                Text(review.overviewMarkdown)
-                    .font(.body)
-                    .foregroundStyle(.primary)
-                    .lineSpacing(4)
-                    .textSelection(.enabled)
+                MarkdownBlockView(source: review.overviewMarkdown)
             } else if totalDaySources > 0 {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("当天已有 \(dayRecordings.count) 条录音、\(dayNotes.count) 条手记，点击生成当日 AI 概览与分类总结。")
@@ -449,41 +448,84 @@ struct ReviewView: View {
         }
     }
 
-    // MARK: - 当日录音关联入口
+    // MARK: - 当日录音关联入口（默认折叠，避免与「时间线」重复平铺）
 
     @ViewBuilder
     private var dayRecordingsCard: some View {
         if !dayRecordings.isEmpty {
+            let totalDur = dayRecordings.reduce(0) { $0 + $1.duration }
             VStack(alignment: .leading, spacing: 8) {
-                Text("当日录音（\(dayRecordings.count) 条）")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
-
-                ForEach(dayRecordings) { item in
-                    NavigationLink(destination: RecordingDetailView(recording: item)) {
-                        HStack(spacing: 10) {
-                            Text(Self.timeHMFormatter.string(from: item.createdAt))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(AppTheme.accent)
-                            Text(item.title)
-                                .font(.subheadline.weight(.medium))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                            Spacer()
-                            Text(formatTime(item.duration))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right")
-                                .font(.caption2)
-                                .foregroundStyle(.tertiary)
+                HStack(spacing: 8) {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showDayRecordings.toggle()
                         }
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 10)
-                        .background(AppTheme.cardSurface, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "waveform")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(AppTheme.accent)
+                            Text("当日录音 · \(dayRecordings.count) 条 · \(formatTime(totalDur))")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Image(systemName: showDayRecordings ? "chevron.up" : "chevron.down")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     .buttonStyle(.plain)
+
+                    Spacer()
+
+                    if let onViewDayInTimeline {
+                        Button {
+                            onViewDayInTimeline(selectedDate)
+                        } label: {
+                            HStack(spacing: 3) {
+                                Text("去时间线")
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(AppTheme.accent)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+
+                if showDayRecordings {
+                    Divider()
+                    ForEach(dayRecordings) { item in
+                        NavigationLink(destination: RecordingDetailView(recording: item)) {
+                            HStack(spacing: 10) {
+                                Text(Self.timeHMFormatter.string(from: item.createdAt))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(AppTheme.accent)
+                                Text(item.title)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(formatTime(item.duration))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundStyle(.tertiary)
+                            }
+                            .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
             }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(AppTheme.cardSurface, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .stroke(AppTheme.borderSubtle, lineWidth: 0.8)
+            )
         }
     }
 

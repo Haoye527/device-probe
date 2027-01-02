@@ -7,6 +7,7 @@ struct WenShengApp: App {
     @StateObject private var modelManager = ModelDownloadManager()
     @StateObject private var queueManager = TranscriptionQueueManager()
     @StateObject private var aiService = AIService()
+    @StateObject private var backupService = BackupService()
 
     private let sharedModelContainer: ModelContainer
     private let containerErrorMessage: String?
@@ -45,6 +46,7 @@ struct WenShengApp: App {
                 .environmentObject(modelManager)
                 .environmentObject(queueManager)
                 .environmentObject(aiService)
+                .environmentObject(backupService)
                 .onAppear {
                     if containerErrorMessage != nil {
                         showContainerWarning = true
