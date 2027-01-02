@@ -19,6 +19,7 @@ struct SettingsView: View {
     @State private var modelSearch = ""
     @State private var showAddProfileSheet = false
     @State private var qwenAPIKeyInput = ""
+    @State private var showQwenAPIKeyPlain = false
     @State private var qwenTestStatus = ""
     @State private var showQwenConfig = false
     @FocusState private var focusedField: String?
@@ -188,11 +189,37 @@ struct SettingsView: View {
                     .keyboardType(.URL)
                     .focused($focusedField, equals: "qwenBaseURL")
 
-                SecureField("DashScope API Key（存入 iOS Keychain）", text: $qwenAPIKeyInput)
+                HStack(spacing: 8) {
+                    Group {
+                        if showQwenAPIKeyPlain {
+                            TextField("DashScope API Key（自动保存）", text: $qwenAPIKeyInput)
+                                .textInputAutocapitalization(.never)
+                                .autocorrectionDisabled()
+                        } else {
+                            SecureField("DashScope API Key（自动保存）", text: $qwenAPIKeyInput)
+                        }
+                    }
                     .focused($focusedField, equals: "qwenAPIKey")
                     .onChange(of: qwenAPIKeyInput) { _, val in
                         QwenASREngine.saveAPIKey(val)
                     }
+
+                    let hasQwenKey = !qwenAPIKeyInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    Text(hasQwenKey ? "已存" : "未填")
+                        .font(.caption2)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background((hasQwenKey ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                        .foregroundStyle(hasQwenKey ? Color.green : Color.orange)
+
+                    Button {
+                        showQwenAPIKeyPlain.toggle()
+                    } label: {
+                        Image(systemName: showQwenAPIKeyPlain ? "eye.slash" : "eye")
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.borderless)
+                }
 
                 TextField("Flash 模型名", text: $queueManager.qwenFlashModel)
                     .textInputAutocapitalization(.never)
@@ -209,6 +236,7 @@ struct SettingsView: View {
 
                 HStack {
                     Button("测试千问 ASR 连通性") {
+                        QwenASREngine.saveAPIKey(qwenAPIKeyInput)
                         qwenTestStatus = "正在测试..."
                         let targetModel = queueManager.engineType == .qwenASRFiletrans
                             ? queueManager.qwenFiletransModel
@@ -226,13 +254,19 @@ struct SettingsView: View {
                             }
                         }
                     }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
                     Spacer()
+
                     if !qwenAPIKeyInput.isEmpty {
                         Button("清空 Key", role: .destructive) {
                             qwenAPIKeyInput = ""
                             QwenASREngine.saveAPIKey("")
+                            qwenTestStatus = ""
                         }
                         .font(.caption)
+                        .buttonStyle(.borderless)
                     }
                 }
 
@@ -486,7 +520,7 @@ struct SettingsView: View {
                     Image(systemName: showAPIKeyPlain ? "eye.slash" : "eye")
                         .foregroundStyle(.secondary)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
             }
 
             HStack {
@@ -504,6 +538,9 @@ struct SettingsView: View {
                         }
                     }
                 }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
                 Spacer()
                 if !apiKeyInput.isEmpty {
                     Button("清空 Key", role: .destructive) {
@@ -512,6 +549,7 @@ struct SettingsView: View {
                         profileTestStatuses.removeValue(forKey: active.id)
                     }
                     .font(.caption)
+                    .buttonStyle(.borderless)
                 }
             }
 
