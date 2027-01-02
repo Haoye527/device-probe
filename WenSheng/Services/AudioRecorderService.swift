@@ -12,6 +12,7 @@ final class AudioRecorderService: ObservableObject {
     @Published var waveformHistory: [Float] = []
     @Published var liveBookmarks: [TimeInterval] = []
     @Published var interruptionError: String?
+    @Published private(set) var recordingStartDate: Date?
 
     /// 录音时把 16kHz 单声道 float 分块回调出去（实时转写预览用）。
     /// 在音频 tap 线程调用，接收方自己切队列，别阻塞。
@@ -23,6 +24,7 @@ final class AudioRecorderService: ObservableObject {
     private var pcmConverter: AVAudioConverter?
     private var timer: Timer?
     private var currentFileName: String?
+    private var startedAtDate: Date?
 
     private var fullWaveformSamples: [Float] = []
     private var tapSampleAccumulator: [Float] = []
@@ -55,6 +57,9 @@ final class AudioRecorderService: ObservableObject {
         self.audioFile = file
         self.fileFormatConverter = nil
         self.currentFileName = fileName
+        let now = Date()
+        self.startedAtDate = now
+        self.recordingStartDate = now
         self.elapsedTime = 0
         self.waveformHistory = []
         self.fullWaveformSamples = []
@@ -205,7 +210,7 @@ final class AudioRecorderService: ObservableObject {
         liveBookmarks.append(elapsedTime)
     }
 
-    func stopRecording() -> (fileName: String, duration: TimeInterval, waveform: [Float], bookmarks: [TimeInterval])? {
+    func stopRecording() -> (fileName: String, duration: TimeInterval, waveform: [Float], bookmarks: [TimeInterval], startedAt: Date)? {
         timer?.invalidate()
         timer = nil
         cleanupObservers()
@@ -221,10 +226,14 @@ final class AudioRecorderService: ObservableObject {
 
         try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
 
+        let startedAt = startedAtDate ?? Date().addingTimeInterval(-elapsedTime)
+        startedAtDate = nil
+        recordingStartDate = nil
+
         guard let fileName = currentFileName else { return nil }
         currentFileName = nil
         let waveform = fullWaveformSamples.isEmpty ? waveformHistory : fullWaveformSamples
-        return (fileName, elapsedTime, waveform, liveBookmarks)
+        return (fileName, elapsedTime, waveform, liveBookmarks, startedAt)
     }
 
     /// 取消录音时同步清理尚未入库的临时音频文件，避免磁盘泄漏。

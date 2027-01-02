@@ -18,6 +18,7 @@ struct RecordingDetailView: View {
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
 
     @State private var selectedSection = 1
+    @AppStorage("prefer_clock_time") private var preferClockTime = true
     @State private var selectedTemplate: AnalysisTemplate = .meeting
     @State private var isAnalyzing = false
     @State private var streamingMarkdown = ""
@@ -148,7 +149,9 @@ struct RecordingDetailView: View {
                 player: player,
                 audioExists: audioExists,
                 isAudioCleaned: recording.isAudioCleaned,
-                fallbackDuration: recording.duration
+                fallbackDuration: recording.duration,
+                baseDate: recording.createdAt,
+                preferClockTime: $preferClockTime
             )
 
             if !sortedBookmarks.isEmpty {
@@ -217,6 +220,25 @@ struct RecordingDetailView: View {
                     } label: {
                         Label("AI 智能起名", systemImage: "sparkles")
                     }
+                }
+
+                Menu {
+                    ForEach(RecordingCategory.presets, id: \.self) { cat in
+                        Button {
+                            recording.category = cat
+                            try? recording.modelContext?.save()
+                        } label: {
+                            Label(cat, systemImage: recording.category == cat ? "checkmark" : "folder")
+                        }
+                    }
+                } label: {
+                    Label("分类（\(recording.category)）", systemImage: "folder")
+                }
+
+                Button {
+                    preferClockTime.toggle()
+                } label: {
+                    Label(preferClockTime ? "切为相对时长" : "切为真实时刻", systemImage: "clock")
                 }
 
                 Divider()
@@ -361,6 +383,8 @@ struct RecordingDetailView: View {
                 player: player,
                 audioExists: audioExists,
                 fallbackDuration: recording.duration,
+                baseDate: recording.createdAt,
+                preferClockTime: preferClockTime,
                 waveformSamples: recording.waveformSamples,
                 bookmarkTimestamps: sortedBookmarks.map { $0.timestamp },
                 segmentCount: cachedSegments.count,
@@ -375,7 +399,7 @@ struct RecordingDetailView: View {
                     }
                 }
             )
-            .frame(width: 92)
+            .frame(width: 96)
             .frame(maxHeight: .infinity)
 
             ScrollViewReader { scrollProxy in
@@ -394,6 +418,8 @@ struct RecordingDetailView: View {
                             ForEach(cachedSegments) { seg in
                                 TranscriptSegmentRowView(
                                     segment: seg,
+                                    createdAt: recording.createdAt,
+                                    preferClockTime: preferClockTime,
                                     isCurrent: seg.id == activeSegmentID,
                                     isSearchMatch: matchedSegmentSet.contains(seg.id),
                                     hasBookmark: bookmarkedSegmentIDs.contains(seg.id),
@@ -528,7 +554,10 @@ struct RecordingDetailView: View {
                             scrollTargetID = segID
                         }
                     } label: {
-                        Label(formatTime(marker.timestamp), systemImage: "bookmark.fill")
+                        Label(
+                            formatDisplayTimestamp(offset: marker.timestamp, createdAt: recording.createdAt, preferClock: preferClockTime),
+                            systemImage: "bookmark.fill"
+                        )
                             .font(.caption.monospacedDigit())
                             .padding(.horizontal, 10)
                             .padding(.vertical, 6)
@@ -850,6 +879,8 @@ private struct CompactPlayerHeaderView: View {
     let audioExists: Bool
     let isAudioCleaned: Bool
     let fallbackDuration: TimeInterval
+    let baseDate: Date
+    @Binding var preferClockTime: Bool
 
     private var effectiveDuration: TimeInterval {
         max(player.duration > 0 ? player.duration : fallbackDuration, 0.01)
@@ -871,12 +902,30 @@ private struct CompactPlayerHeaderView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("\(formatTime(player.currentTime)) / \(formatTime(effectiveDuration))")
-                        .font(.subheadline.monospacedDigit().weight(.semibold))
+                    Button {
+                        preferClockTime.toggle()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Text("\(formatDisplayTimestamp(offset: player.currentTime, createdAt: baseDate, preferClock: preferClockTime)) / \(formatDisplayTimestamp(offset: effectiveDuration, createdAt: baseDate, preferClock: preferClockTime))")
+                                .font(.subheadline.monospacedDigit().weight(.semibold))
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.85)
+                            Image(systemName: preferClockTime ? "clock" : "timer")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+
                     if let loadError = player.loadError {
                         Text(loadError)
                             .font(.caption2)
                             .foregroundStyle(.red)
+                    } else if preferClockTime {
+                        Text("已播 \(formatTime(player.currentTime)) / \(formatTime(effectiveDuration)) · \(player.skipSilence && !player.speechRanges.isEmpty ? "跳静音" : "完整")")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     } else {
                         Text(player.skipSilence && !player.speechRanges.isEmpty ? "自动跳过中间静音段" : "完整连续播放")
                             .font(.caption2)
@@ -943,6 +992,8 @@ private struct LeftVerticalProgressRailView: View {
     @ObservedObject var player: AudioPlayerService
     let audioExists: Bool
     let fallbackDuration: TimeInterval
+    let baseDate: Date
+    let preferClockTime: Bool
     let waveformSamples: [Float]
     let bookmarkTimestamps: [TimeInterval]
     let segmentCount: Int
@@ -1002,7 +1053,7 @@ private struct LeftVerticalProgressRailView: View {
             .buttonStyle(.plain)
             .foregroundStyle(Color.accentColor)
 
-            Text(formatTime(displayTime))
+            Text(formatDisplayTimestamp(offset: displayTime, createdAt: baseDate, preferClock: preferClockTime))
                 .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(Color.accentColor)
                 .lineLimit(1)
@@ -1094,9 +1145,10 @@ private struct LeftVerticalProgressRailView: View {
                 )
             }
 
-            Text(formatTime(total))
+            Text(formatDisplayTimestamp(offset: total, createdAt: baseDate, preferClock: preferClockTime))
                 .font(.system(size: 10, weight: .regular, design: .rounded).monospacedDigit())
                 .foregroundStyle(.secondary)
+                .lineLimit(1)
         }
         .padding(.vertical, 6)
         .padding(.horizontal, 3)
@@ -1108,6 +1160,8 @@ private struct LeftVerticalProgressRailView: View {
         // 先把绘制要用的值全部绑成不可变局部常量，再交给独立静态绘制函数，
         // 避免 Canvas 闭包里混着视图状态访问导致 Release 全模块类型推导超时。
         let totalValue: TimeInterval = total
+        let baseDateValue: Date = baseDate
+        let useClockTime: Bool = preferClockTime
         let samples: [Float] = waveformSamples
         let bookmarks: [TimeInterval] = bookmarkTimestamps
         let span: ClosedRange<TimeInterval>? = visibleTimeSpan
@@ -1121,6 +1175,8 @@ private struct LeftVerticalProgressRailView: View {
                     size: size,
                     progress: progress,
                     total: totalValue,
+                    baseDate: baseDateValue,
+                    preferClockTime: useClockTime,
                     waveformSamples: samples,
                     bookmarkTimestamps: bookmarks,
                     visibleTimeSpan: span,
@@ -1138,6 +1194,8 @@ private struct LeftVerticalProgressRailView: View {
         size: CGSize,
         progress: Double,
         total: TimeInterval,
+        baseDate: Date,
+        preferClockTime: Bool,
         waveformSamples: [Float],
         bookmarkTimestamps: [TimeInterval],
         visibleTimeSpan: ClosedRange<TimeInterval>?,
@@ -1147,7 +1205,7 @@ private struct LeftVerticalProgressRailView: View {
         phase: Double
     ) {
         let playY: CGFloat = CGFloat(progress) * size.height
-        let rulerWidth: CGFloat = 38
+        let rulerWidth: CGFloat = 44
         let waveLeft: CGFloat = rulerWidth + 2
         let waveWidth: CGFloat = max(size.width - waveLeft - 6, 22)
         let centerX: CGFloat = waveLeft + waveWidth * 0.5
@@ -1162,7 +1220,7 @@ private struct LeftVerticalProgressRailView: View {
             context.fill(Path(roundedRect: bandRect, cornerRadius: 4), with: .color(Color.accentColor.opacity(0.09)))
         }
 
-        // 中间时间刻度尺（随缩放自动加密）
+        // 中间时间刻度尺（随缩放自动加密，支持真实时刻/相对偏移切换）
         let tickIntervals: Int = {
             if size.height < 220 { return 2 }
             for candidate in [32, 16, 8, 4] {
@@ -1180,7 +1238,8 @@ private struct LeftVerticalProgressRailView: View {
             let hairline = CGRect(x: rulerWidth - 4, y: tickY, width: size.width - rulerWidth + 2, height: 0.6)
             context.fill(Path(hairline), with: .color(Color.secondary.opacity(0.22)))
 
-            let label = Text(formatTime(tickTime))
+            let labelText: String = formatDisplayTimestamp(offset: tickTime, createdAt: baseDate, preferClock: preferClockTime)
+            let label = Text(labelText)
                 .font(.system(size: 8.5, weight: .medium, design: .rounded).monospacedDigit())
                 .foregroundColor(Color.secondary.opacity(0.85))
             context.draw(label, at: CGPoint(x: 2, y: tickY), anchor: .leading)
@@ -1276,6 +1335,8 @@ private struct LeftVerticalProgressRailView: View {
 
 private struct TranscriptSegmentRowView: View {
     let segment: TranscriptSegment
+    let createdAt: Date
+    let preferClockTime: Bool
     let isCurrent: Bool
     let isSearchMatch: Bool
     let hasBookmark: Bool
@@ -1286,7 +1347,7 @@ private struct TranscriptSegmentRowView: View {
         HStack(alignment: .top, spacing: 10) {
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    Text(formatTime(segment.startTime))
+                    Text(formatDisplayTimestamp(offset: segment.startTime, createdAt: createdAt, preferClock: preferClockTime))
                         .font(.caption.monospacedDigit().weight(.medium))
                         .foregroundStyle(isCurrent ? Color.accentColor : Color.blue)
                     if !segment.speakerLabel.isEmpty {

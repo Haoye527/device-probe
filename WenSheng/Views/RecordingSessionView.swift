@@ -9,6 +9,8 @@ struct RecordingSessionView: View {
     @EnvironmentObject private var queueManager: TranscriptionQueueManager
 
     @AppStorage("default_asr_language") private var selectedLang = "zh-Hans"
+    @AppStorage("prefer_clock_time") private var preferClockTime = true
+    @State private var selectedCategory = "未分类"
     @State private var errorMessage: String?
     @State private var isFinishing = false
     @State private var showCancelConfirm = false
@@ -17,19 +19,37 @@ struct RecordingSessionView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 14) {
-                // Silero-VAD status pill
+                // Silero-VAD status pill + 分类选择
                 HStack(spacing: 8) {
-                    Circle()
-                        .fill(recorder.isPaused ? Color.orange : (recorder.isVoiceDetected ? Color.green : Color.secondary))
-                        .frame(width: 8, height: 8)
-                    Text(recorder.isPaused
-                         ? "录音已暂停"
-                         : (recorder.isVoiceDetected ? "Silero-VAD：检测到人声" : "Silero-VAD：静音过滤中"))
-                        .font(.caption.weight(.medium))
+                    HStack(spacing: 8) {
+                        Circle()
+                            .fill(recorder.isPaused ? Color.orange : (recorder.isVoiceDetected ? Color.green : Color.secondary))
+                            .frame(width: 8, height: 8)
+                        Text(recorder.isPaused
+                             ? "录音已暂停"
+                             : (recorder.isVoiceDetected ? "Silero-VAD：检测到人声" : "Silero-VAD：静音过滤中"))
+                            .font(.caption.weight(.medium))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .background(.ultraThinMaterial, in: Capsule())
+
+                    Menu {
+                        ForEach(RecordingCategory.presets, id: \.self) { cat in
+                            Button {
+                                selectedCategory = cat
+                            } label: {
+                                Label(cat, systemImage: selectedCategory == cat ? "checkmark" : "folder")
+                            }
+                        }
+                    } label: {
+                        Label(selectedCategory, systemImage: "folder")
+                            .font(.caption.weight(.medium))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                            .background(.ultraThinMaterial, in: Capsule())
+                    }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 6)
-                .background(.ultraThinMaterial, in: Capsule())
 
                 if let interruption = recorder.interruptionError {
                     Text(interruption)
@@ -38,8 +58,24 @@ struct RecordingSessionView: View {
                         .padding(.horizontal)
                 }
 
-                Text(formatTime(recorder.elapsedTime))
-                    .font(.system(size: 46, weight: .light, design: .rounded).monospacedDigit())
+                let startBase = recorder.recordingStartDate ?? Date()
+                VStack(spacing: 4) {
+                    Text(preferClockTime
+                         ? formatClockTime(base: startBase, offset: recorder.elapsedTime)
+                         : formatTime(recorder.elapsedTime))
+                        .font(.system(size: 46, weight: .light, design: .rounded).monospacedDigit())
+
+                    Button {
+                        preferClockTime.toggle()
+                    } label: {
+                        Text(preferClockTime
+                             ? "已录 \(formatTime(recorder.elapsedTime)) · 点此切为相对时长"
+                             : "开始于 \(formatClockTime(base: startBase)) · 点此切为真实时刻")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 // Live waveform
                 HStack(alignment: .center, spacing: 3) {
@@ -250,8 +286,10 @@ struct RecordingSessionView: View {
     }
 
     private func liveRow(time: TimeInterval, text: String, isPartial: Bool) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            Text(formatTime(time))
+        let startBase = recorder.recordingStartDate ?? Date()
+        let timeLabel = formatDisplayTimestamp(offset: time, createdAt: startBase, preferClock: preferClockTime)
+        return HStack(alignment: .top, spacing: 8) {
+            Text(timeLabel)
                 .font(.caption.monospacedDigit().weight(.medium))
                 .foregroundStyle(isPartial ? Color.secondary : Color.blue)
                 .padding(.horizontal, 6)
@@ -279,10 +317,12 @@ struct RecordingSessionView: View {
             let formatter = DateFormatter()
             formatter.dateFormat = "MM月dd日 HH:mm 录音"
             let item = RecordingItem(
-                title: formatter.string(from: Date()),
+                title: formatter.string(from: result.startedAt),
+                createdAt: result.startedAt,
                 duration: result.duration,
                 audioFileName: result.fileName,
-                languageCode: selectedLang == "auto" ? (liveResult.detectedLanguage ?? "auto") : selectedLang
+                languageCode: selectedLang == "auto" ? (liveResult.detectedLanguage ?? "auto") : selectedLang,
+                category: selectedCategory
             )
             item.waveformSamples = result.waveform
             item.bookmarks = result.bookmarks.map { BookmarkMarker(timestamp: $0) }

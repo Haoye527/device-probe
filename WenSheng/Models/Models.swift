@@ -260,6 +260,11 @@ struct OfflineModelID: Hashable, Identifiable {
     }
 }
 
+enum RecordingCategory {
+    static let presets = ["未分类", "工作会议", "课堂学习", "灵感随记", "个人生活"]
+    static let filterChips = ["全部", "仅标星", "工作会议", "课堂学习", "灵感随记", "个人生活", "未分类"]
+}
+
 @Model
 final class RecordingItem {
     var id: UUID
@@ -268,6 +273,7 @@ final class RecordingItem {
     var duration: TimeInterval
     var audioFileName: String?
     var languageCode: String
+    var category: String = "未分类"
     var isStarred: Bool
     var isAudioCleaned: Bool
     var transcriptEdited: Bool
@@ -288,6 +294,7 @@ final class RecordingItem {
         duration: TimeInterval = 0,
         audioFileName: String? = nil,
         languageCode: String = "zh-Hans",
+        category: String = "未分类",
         isStarred: Bool = false
     ) {
         self.id = UUID()
@@ -296,6 +303,7 @@ final class RecordingItem {
         self.duration = duration
         self.audioFileName = audioFileName
         self.languageCode = languageCode
+        self.category = category
         self.isStarred = isStarred
         self.isAudioCleaned = false
         self.transcriptEdited = false
@@ -405,4 +413,26 @@ func formatTime(_ seconds: TimeInterval) -> String {
         return String(format: "%d:%02d:%02d", hours, mins, secs)
     }
     return String(format: "%02d:%02d", mins, secs)
+}
+
+/// 格式化“真实时钟时刻”（例如 14:23:05），支持高频 Canvas 与长列表渲染。
+func formatClockTime(base: Date, offset: TimeInterval = 0) -> String {
+    let target = base.addingTimeInterval(max(offset, 0))
+    let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: target)
+    return String(format: "%02d:%02d:%02d", comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0)
+}
+
+/// 列表卡片用的“起始–结束”真实时段（例如 14:23–14:25）。
+func formatClockRange(start: Date, duration: TimeInterval) -> String {
+    let startComps = Calendar.current.dateComponents([.hour, .minute], from: start)
+    let endComps = Calendar.current.dateComponents([.hour, .minute], from: start.addingTimeInterval(max(duration, 0)))
+    return String(
+        format: "%02d:%02d–%02d:%02d",
+        startComps.hour ?? 0, startComps.minute ?? 0,
+        endComps.hour ?? 0, endComps.minute ?? 0
+    )
+}
+
+func formatDisplayTimestamp(offset: TimeInterval, createdAt: Date, preferClock: Bool) -> String {
+    preferClock ? formatClockTime(base: createdAt, offset: offset) : formatTime(offset)
 }
