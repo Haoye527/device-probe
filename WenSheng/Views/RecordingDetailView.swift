@@ -3,6 +3,11 @@ import AVFoundation
 import EventKit
 
 struct RecordingDetailView: View {
+    // AudioPlayerService 是 @MainActor 类，holder 也须 MainActor 隔离，
+    // 否则在非隔离上下文调用其 init() 会报编译错误。
+    // 用 @State 持有 holder（而非 @StateObject）是刻意的：
+    // 避免 currentTime 高频发布导致整个详情页反复重绘。
+    @MainActor
     private final class PlayerHolder {
         let player = AudioPlayerService()
     }
