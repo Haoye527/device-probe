@@ -24,11 +24,52 @@ final class TinyASRBridge {
         let text: String
     }
 
-    private static let lidCacheLock = NSLock()
-    private static var cachedLIDPath: String?
-    private static var cachedLIDData: Data?
-    private static var cachedVADPath: String?
-    private static var cachedVADData: Data?
+    /// TinyLID/VAD 模型字节缓存：全部状态收进带锁盒子，
+    /// 避免静态可变存储在 Swift 6 并发检查下报错。
+    private final class ModelBytesCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var lidPath: String?
+        private var lidData: Data?
+        private var vadPath: String?
+        private var vadData: Data?
+
+        func bytes(path: URL, isLID: Bool) -> Data? {
+            lock.lock()
+            defer { lock.unlock() }
+            if isLID {
+                if lidPath == path.path, let data = lidData { return data }
+                guard let data = try? Data(contentsOf: path), !data.isEmpty else { return nil }
+                lidPath = path.path
+                lidData = data
+                return data
+            } else {
+                if vadPath == path.path, let data = vadData { return data }
+                guard let data = try? Data(contentsOf: path), !data.isEmpty else { return nil }
+                vadPath = path.path
+                vadData = data
+                return data
+            }
+        }
+    }
+
+    private static let modelBytesCache = ModelBytesCache()
+
+    /// AVAudioConverter 输入闭包用的带锁 EOF 标记，
+    /// 避免闭包捕获并修改局部 var / 跨线程读写属性。
+    final class EOFBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var reachedEOF = false
+        var isEOF: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return reachedEOF
+        }
+        func markEOF() {
+            lock.lock()
+            defer { lock.unlock() }
+            reachedEOF = true
+        }
+    }
 
     /// 流式语音预处理：去直流偏置 + 自适应软增益，改善远场/小声中文识别率与 VAD 灵敏度。
     static func enhanceSpeechPCM(_ samples: inout [Float], maxGain: Float = 5.0) {
@@ -233,21 +274,7 @@ final class TinyASRBridge {
     }
 
     private static func cachedModelBytes(path: URL, isLID: Bool) -> Data? {
-        lidCacheLock.lock()
-        defer { lidCacheLock.unlock() }
-        if isLID {
-            if cachedLIDPath == path.path, let data = cachedLIDData { return data }
-            guard let data = try? Data(contentsOf: path), !data.isEmpty else { return nil }
-            cachedLIDPath = path.path
-            cachedLIDData = data
-            return data
-        } else {
-            if cachedVADPath == path.path, let data = cachedVADData { return data }
-            guard let data = try? Data(contentsOf: path), !data.isEmpty else { return nil }
-            cachedVADPath = path.path
-            cachedVADData = data
-            return data
-        }
+        modelBytesCache.bytes(path: path, isLID: isLID)
     }
 
     static func detectLanguage(samples: [Float], candidates: [String], modelDirectory: URL) -> String? {
@@ -373,14 +400,15 @@ final class TinyASRBridge {
     }
 
     /// 按窗口大小按需流式吐出 16kHz Float PCM，供长音频分段识别使用，避免 2 小时音频整段入内存。
-    final class PCMWindowReader {
+    /// 串行使用（每次 await 一个窗口），标 @unchecked Sendable 供 Task.detached 捕获。
+    final class PCMWindowReader: @unchecked Sendable {
         private var reader: AVAssetReader?
         private var output: AVAssetReaderAudioMixOutput?
         private var fallbackFile: AVAudioFile?
         private var fallbackConverter: AVAudioConverter?
         private var fallbackInBuf: AVAudioPCMBuffer?
         private var fallbackOutBuf: AVAudioPCMBuffer?
-        private var fallbackEOF = false
+        private let fallbackEOF = EOFBox()
         private var remainder: [Float] = []
         private var scratch: [Float] = []
 
@@ -460,11 +488,12 @@ final class TinyASRBridge {
                     }
                 }
             } else if let file = fallbackFile, let conv = fallbackConverter, let inBuf = fallbackInBuf, let outBuf = fallbackOutBuf {
-                while window.count < maxSamples && !fallbackEOF {
+                while window.count < maxSamples && !fallbackEOF.isEOF {
                     outBuf.frameLength = 0
                     var err: NSError?
+                    let eofBox = fallbackEOF
                     let status = conv.convert(to: outBuf, error: &err) { _, outStatus in
-                        if self.fallbackEOF {
+                        if eofBox.isEOF {
                             outStatus.pointee = .endOfStream
                             return nil
                         }
@@ -475,12 +504,12 @@ final class TinyASRBridge {
                                 outStatus.pointee = .haveData
                                 return inBuf
                             } else {
-                                self.fallbackEOF = true
+                                eofBox.markEOF()
                                 outStatus.pointee = .endOfStream
                                 return nil
                             }
                         } catch {
-                            self.fallbackEOF = true
+                            eofBox.markEOF()
                             outStatus.pointee = .endOfStream
                             return nil
                         }
@@ -594,16 +623,16 @@ final class TinyASRBridge {
             return
         }
 
-        var reachedEOF = false
+        let eofBox = EOFBox()
         var delivered = 0
 
-        while !reachedEOF {
+        while !eofBox.isEOF {
             if let maxSamples, delivered >= maxSamples { break }
             outputBuffer.frameLength = 0
             var convError: NSError?
 
             let status = converter.convert(to: outputBuffer, error: &convError) { _, outStatus in
-                if reachedEOF {
+                if eofBox.isEOF {
                     outStatus.pointee = .endOfStream
                     return nil
                 }
@@ -614,12 +643,12 @@ final class TinyASRBridge {
                         outStatus.pointee = .haveData
                         return inputBuffer
                     } else {
-                        reachedEOF = true
+                        eofBox.markEOF()
                         outStatus.pointee = .endOfStream
                         return nil
                     }
                 } catch {
-                    reachedEOF = true
+                    eofBox.markEOF()
                     outStatus.pointee = .endOfStream
                     return nil
                 }

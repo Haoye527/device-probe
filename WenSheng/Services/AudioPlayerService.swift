@@ -288,7 +288,8 @@ final class AudioPlayerService: NSObject, ObservableObject {
 
 extension AudioPlayerService: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            guard let self else { return }
             self.isPlaying = false
             self.currentTime = self.duration
             self.stopTimer()

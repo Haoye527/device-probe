@@ -1091,89 +1091,137 @@ private struct LeftVerticalProgressRailView: View {
     }
 
     private func waveformCanvas(height: CGFloat, progress: Double) -> some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !player.isPlaying)) { timeline in
+        // 先把绘制要用的值全部绑成不可变局部常量，再交给独立静态绘制函数，
+        // 避免 Canvas 闭包里混着视图状态访问导致 Release 全模块类型推导超时。
+        let totalValue: TimeInterval = total
+        let samples: [Float] = waveformSamples
+        let bookmarks: [TimeInterval] = bookmarkTimestamps
+        let span: ClosedRange<TimeInterval>? = visibleTimeSpan
+        let speechRanges: [AudioPlayerService.SpeechRange] = player.speechRanges
+        let playing: Bool = player.isPlaying
+        let hasAudio: Bool = audioExists
+        return TimelineView(.animation(minimumInterval: 1.0 / 24.0, paused: !playing)) { timeline in
             Canvas { context, size in
-                let playY = CGFloat(progress) * size.height
-                let centerX = size.width * 0.5
-                let maxBarWidth = max(size.width - 14, 14)
-                let phase = timeline.date.timeIntervalSinceReferenceDate * 7.5
-
-                // 右侧文字当前可视区域在左侧时间轴上的对齐高亮带
-                if let span = visibleTimeSpan {
-                    let topY = max(0, CGFloat(span.lowerBound / total) * size.height)
-                    let botY = min(size.height, CGFloat(span.upperBound / total) * size.height)
-                    let bandH = max(6, botY - topY)
-                    let bandRect = CGRect(x: 2, y: topY, width: size.width - 4, height: bandH)
-                    context.fill(Path(roundedRect: bandRect, cornerRadius: 4), with: .color(Color.accentColor.opacity(0.09)))
-                }
-
-                // 竖向对称离散声波条（每 4.5pt 一条）
-                let pitch: CGFloat = 4.5
-                let barThickness: CGFloat = 2.4
-                let count = max(Int(size.height / pitch), 1)
-
-                for i in 0..<count {
-                    let y = CGFloat(i) * pitch + pitch * 0.5
-                    let barRatio = Double(i) / Double(count)
-                    var amp = sampleAmplitude(at: barRatio, barIndex: i)
-
-                    // 播放时靠近播放头的波形条呈现行进动感波纹
-                    let dist = abs(y - playY)
-                    if player.isPlaying && dist < 26 {
-                        let proximity = 1.0 - Double(dist / 26.0)
-                        let ripple = 1.0 + 0.28 * proximity * (0.5 + 0.5 * sin(phase - Double(i) * 0.65))
-                        amp = min(1.0, amp * Float(ripple))
-                    }
-
-                    let barW = max(3.0, CGFloat(amp) * maxBarWidth)
-                    let rect = CGRect(
-                        x: centerX - barW * 0.5,
-                        y: y - barThickness * 0.5,
-                        width: barW,
-                        height: barThickness
-                    )
-
-                    let color: Color
-                    if y <= playY {
-                        color = (player.isPlaying && dist < 14) ? Color.accentColor : Color.accentColor.opacity(0.82)
-                    } else {
-                        color = Color.secondary.opacity(0.32)
-                    }
-                    context.fill(Path(roundedRect: rect, cornerRadius: barThickness * 0.5), with: .color(color))
-                }
-
-                // 重点标记橙点
-                for ts in bookmarkTimestamps {
-                    let markerY = min(max(CGFloat(ts / total) * size.height, 4), size.height - 4)
-                    let dotRect = CGRect(x: size.width - 9, y: markerY - 3, width: 6, height: 6)
-                    context.fill(Path(ellipseIn: dotRect), with: .color(.orange))
-                }
-
-                // 推进中的播放指针线与高亮点
-                if audioExists {
-                    let clampedY = min(max(playY, 2), size.height - 2)
-                    let lineRect = CGRect(x: 3, y: clampedY - 1, width: size.width - 6, height: 2)
-                    context.fill(Path(roundedRect: lineRect, cornerRadius: 1), with: .color(Color.accentColor))
-
-                    let outerDot = CGRect(x: centerX - 5, y: clampedY - 5, width: 10, height: 10)
-                    let innerDot = CGRect(x: centerX - 3, y: clampedY - 3, width: 6, height: 6)
-                    context.fill(Path(ellipseIn: outerDot), with: .color(.white))
-                    context.fill(Path(ellipseIn: innerDot), with: .color(Color.accentColor))
-                }
+                Self.drawWaveform(
+                    context: &context,
+                    size: size,
+                    progress: progress,
+                    total: totalValue,
+                    waveformSamples: samples,
+                    bookmarkTimestamps: bookmarks,
+                    visibleTimeSpan: span,
+                    speechRanges: speechRanges,
+                    isPlaying: playing,
+                    audioExists: hasAudio,
+                    phase: timeline.date.timeIntervalSinceReferenceDate * 7.5
+                )
             }
         }
     }
 
-    private func sampleAmplitude(at ratio: Double, barIndex: Int) -> Float {
-        let time = ratio * total
+    private static func drawWaveform(
+        context: inout GraphicsContext,
+        size: CGSize,
+        progress: Double,
+        total: TimeInterval,
+        waveformSamples: [Float],
+        bookmarkTimestamps: [TimeInterval],
+        visibleTimeSpan: ClosedRange<TimeInterval>?,
+        speechRanges: [AudioPlayerService.SpeechRange],
+        isPlaying: Bool,
+        audioExists: Bool,
+        phase: Double
+    ) {
+        let playY: CGFloat = CGFloat(progress) * size.height
+        let centerX: CGFloat = size.width * 0.5
+        let maxBarWidth: CGFloat = max(size.width - 14, 14)
+
+        // 右侧文字当前可视区域在左侧时间轴上的对齐高亮带
+        if let span = visibleTimeSpan {
+            let topY: CGFloat = max(0, CGFloat(span.lowerBound / total) * size.height)
+            let botY: CGFloat = min(size.height, CGFloat(span.upperBound / total) * size.height)
+            let bandH: CGFloat = max(6, botY - topY)
+            let bandRect = CGRect(x: 2, y: topY, width: size.width - 4, height: bandH)
+            context.fill(Path(roundedRect: bandRect, cornerRadius: 4), with: .color(Color.accentColor.opacity(0.09)))
+        }
+
+        // 竖向对称离散声波条（每 4.5pt 一条）
+        let pitch: CGFloat = 4.5
+        let barThickness: CGFloat = 2.4
+        let count: Int = max(Int(size.height / pitch), 1)
+
+        for i in 0..<count {
+            let y: CGFloat = CGFloat(i) * pitch + pitch * 0.5
+            let barRatio: Double = Double(i) / Double(count)
+            var amp: Float = sampleAmplitude(
+                at: barRatio,
+                barIndex: i,
+                total: total,
+                waveformSamples: waveformSamples,
+                speechRanges: speechRanges
+            )
+
+            // 播放时靠近播放头的波形条呈现行进动感波纹
+            let dist: CGFloat = abs(y - playY)
+            if isPlaying && dist < 26 {
+                let proximity: Double = 1.0 - Double(dist / 26.0)
+                let ripple: Double = 1.0 + 0.28 * proximity * (0.5 + 0.5 * sin(phase - Double(i) * 0.65))
+                amp = min(1.0, amp * Float(ripple))
+            }
+
+            let barW: CGFloat = max(3.0, CGFloat(amp) * maxBarWidth)
+            let rect = CGRect(
+                x: centerX - barW * 0.5,
+                y: y - barThickness * 0.5,
+                width: barW,
+                height: barThickness
+            )
+
+            let color: Color
+            if y <= playY {
+                color = (isPlaying && dist < 14) ? Color.accentColor : Color.accentColor.opacity(0.82)
+            } else {
+                color = Color.secondary.opacity(0.32)
+            }
+            context.fill(Path(roundedRect: rect, cornerRadius: barThickness * 0.5), with: .color(color))
+        }
+
+        // 重点标记橙点
+        for ts in bookmarkTimestamps {
+            let markerY: CGFloat = min(max(CGFloat(ts / total) * size.height, 4), size.height - 4)
+            let dotRect = CGRect(x: size.width - 9, y: markerY - 3, width: 6, height: 6)
+            context.fill(Path(ellipseIn: dotRect), with: .color(Color.orange))
+        }
+
+        // 推进中的播放指针线与高亮点
+        if audioExists {
+            let clampedY: CGFloat = min(max(playY, 2), size.height - 2)
+            let lineRect = CGRect(x: 3, y: clampedY - 1, width: size.width - 6, height: 2)
+            context.fill(Path(roundedRect: lineRect, cornerRadius: 1), with: .color(Color.accentColor))
+
+            let outerDot = CGRect(x: centerX - 5, y: clampedY - 5, width: 10, height: 10)
+            let innerDot = CGRect(x: centerX - 3, y: clampedY - 3, width: 6, height: 6)
+            context.fill(Path(ellipseIn: outerDot), with: .color(Color.white))
+            context.fill(Path(ellipseIn: innerDot), with: .color(Color.accentColor))
+        }
+    }
+
+    private static func sampleAmplitude(
+        at ratio: Double,
+        barIndex: Int,
+        total: TimeInterval,
+        waveformSamples: [Float],
+        speechRanges: [AudioPlayerService.SpeechRange]
+    ) -> Float {
+        let time: TimeInterval = ratio * total
         if !waveformSamples.isEmpty {
-            let idx = min(waveformSamples.count - 1, max(0, Int(ratio * Double(waveformSamples.count))))
-            let raw = waveformSamples[idx]
+            let idx: Int = min(waveformSamples.count - 1, max(0, Int(ratio * Double(waveformSamples.count))))
+            let raw: Float = waveformSamples[idx]
             return min(max(raw, 0.08), 1.0)
         }
         // 无波形数据时，依据人声区间与静音区间生成自然竖向声波起伏
-        if player.speechRanges.contains(where: { time >= $0.start && time <= $0.end }) {
-            let wave = 0.45 + 0.45 * abs(sin(Double(barIndex) * 0.63) * cos(Double(barIndex) * 0.27))
+        if speechRanges.contains(where: { time >= $0.start && time <= $0.end }) {
+            let wave: Double = 0.45 + 0.45 * abs(sin(Double(barIndex) * 0.63) * cos(Double(barIndex) * 0.27))
             return Float(wave)
         }
         return 0.09

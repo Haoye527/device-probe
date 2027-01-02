@@ -93,22 +93,23 @@ final class LiveTranscriptionService: ObservableObject {
     /// 等待流式会话彻底刷完并释放 C 模型内存后，再返回最终识别语种，避免与离线转写双模型并发占满内存。
     func finishAndWait() async -> String? {
         let relay = makeEventRelay()
+        let core = self.core
+        let service = self
         return await withCheckedContinuation { continuation in
-            core.finish(onEvent: relay, completion: { [weak self] detected in
-                let service = self
+            core.finish(onEvent: relay, completion: { detected in
                 Task { @MainActor in
                     if let detected {
-                        service?.detectedLanguage = detected
+                        service.detectedLanguage = detected
                     }
-                    continuation.resume(returning: service?.detectedLanguage ?? detected)
+                    continuation.resume(returning: service.detectedLanguage ?? detected)
                 }
             })
         }
     }
 
-    private nonisolated func makeEventRelay() -> @Sendable (LiveCore.Event) -> Void {
-        { [weak self] event in
-            let service = self
+    private func makeEventRelay() -> @Sendable (LiveCore.Event) -> Void {
+        let service = self
+        return { [weak service] event in
             Task { @MainActor in
                 service?.apply(event)
             }
@@ -146,7 +147,7 @@ private final class LiveCore: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "wensheng.live-asr", qos: .userInitiated)
     private var pending: [Float] = []
-    private var onEvent: ((Event) -> Void)?
+    private var onEvent: (@Sendable (Event) -> Void)?
     private var finished = false
     private var finalizedSegments: [LiveSegment] = []
     private var activeTokens: [TinyASRBridge.ASRWordToken] = []
@@ -161,7 +162,7 @@ private final class LiveCore: @unchecked Sendable {
     #endif
 
     func start(modelDirectory: URL, pack: OfflineModelID, languageCode: String,
-               onEvent: @escaping (Event) -> Void) {
+               onEvent: @escaping @Sendable (Event) -> Void) {
         queue.async {
             self.resetLocked()
             self.onEvent = onEvent
@@ -174,7 +175,7 @@ private final class LiveCore: @unchecked Sendable {
     }
 
     func startAuto(modelDirectory: URL, downloadedPacks: [OfflineModelID],
-                   onEvent: @escaping (Event) -> Void) {
+                   onEvent: @escaping @Sendable (Event) -> Void) {
         queue.async {
             self.resetLocked()
             self.onEvent = onEvent
@@ -214,7 +215,7 @@ private final class LiveCore: @unchecked Sendable {
         }
     }
 
-    func finish(onEvent: @escaping (Event) -> Void, completion: ((String?) -> Void)?) {
+    func finish(onEvent: @escaping @Sendable (Event) -> Void, completion: (@Sendable (String?) -> Void)?) {
         queue.async {
             self.onEvent = onEvent
             self.finished = true

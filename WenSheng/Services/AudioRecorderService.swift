@@ -89,16 +89,21 @@ final class AudioRecorderService: ObservableObject {
             self.fileFormatConverter = nil
         }
 
-        var tapCounter = 0
+        // tap 在音频线程回调：把要用的对象先绑成不可变局部常量，
+        // 不在 tap 线程读写 @MainActor 隔离的属性，计数器用带锁的盒子。
+        let tapFile = self.audioFile
+        let tapFileConverter = self.fileFormatConverter
+        let tapPCMConverter = self.pcmConverter
+        let tapHandler = self.onPCM16k
+        let tapCounter = TapCounter()
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
-            guard let self else { return }
             let rms = Self.calculateRMS(buffer: buffer)
             let voiceActive = rms > 0.015
             let level = min(max(rms * 8, 0.05), 1.0)
 
             // 写入文件（若中途蓝牙等切换导致格式变化，自动转成文件初始格式避免崩溃）
-            if let file = self.audioFile {
-                if let fileConv = self.fileFormatConverter,
+            if let file = tapFile {
+                if let fileConv = tapFileConverter,
                    let converted = Self.convertBuffer(buffer, using: fileConv) {
                     try? file.write(from: converted)
                 } else if buffer.format == file.processingFormat {
@@ -107,27 +112,54 @@ final class AudioRecorderService: ObservableObject {
             }
 
             // 同一份音频转 16kHz 单声道喂实时转写。
-            if let handler = self.onPCM16k,
-               let converter = self.pcmConverter,
+            if let handler = tapHandler,
+               let converter = tapPCMConverter,
                let out = Self.convertBuffer(buffer, using: converter),
                out.frameLength > 0,
                let ptr = out.floatChannelData?[0] {
                 handler(Array(UnsafeBufferPointer(start: ptr, count: Int(out.frameLength))))
             }
 
-            tapCounter += 1
-            if tapCounter % 2 == 0 || tapCounter == 1 {
+            let count = tapCounter.next()
+            if count % 2 == 0 || count == 1 {
+                let service = self
                 Task { @MainActor in
-                    guard self.isRecording, !self.isPaused else { return }
-                    self.currentLevel = level
-                    self.isVoiceDetected = voiceActive
-                    if self.waveformHistory.count > 120 {
-                        self.waveformHistory.removeFirst()
+                    guard let service, service.isRecording, !service.isPaused else { return }
+                    service.currentLevel = level
+                    service.isVoiceDetected = voiceActive
+                    if service.waveformHistory.count > 120 {
+                        service.waveformHistory.removeFirst()
                     }
-                    self.waveformHistory.append(level)
-                    self.appendFullWaveformSample(level)
+                    service.waveformHistory.append(level)
+                    service.appendFullWaveformSample(level)
                 }
             }
+        }
+    }
+
+    /// 音频 tap 线程用的带锁计数器，避免闭包捕获并修改局部 var。
+    private final class TapCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value = 0
+        func next() -> Int {
+            lock.lock()
+            defer { lock.unlock() }
+            value += 1
+            return value
+        }
+    }
+
+    /// AVAudioConverter 输入闭包用的带锁一次性标记。
+    private final class FeedFlag: @unchecked Sendable {
+        private let lock = NSLock()
+        private var fed = false
+        /// 第一次调用返回 true，之后返回 false。
+        func claim() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if fed { return false }
+            fed = true
+            return true
         }
     }
 
@@ -135,14 +167,13 @@ final class AudioRecorderService: ObservableObject {
         let ratio = converter.outputFormat.sampleRate / max(buffer.format.sampleRate, 1)
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
         guard let out = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity) else { return nil }
-        var fed = false
+        let feedFlag = FeedFlag()
         var convError: NSError?
         converter.convert(to: out, error: &convError) { _, status in
-            if fed {
+            if !feedFlag.claim() {
                 status.pointee = .noDataNow
                 return nil
             }
-            fed = true
             status.pointee = .haveData
             return buffer
         }
@@ -379,17 +410,18 @@ final class AudioRecorderService: ObservableObject {
                   let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
             let optionsVal = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             let shouldResume = AVAudioSession.InterruptionOptions(rawValue: optionsVal).contains(.shouldResume)
-            Task { @MainActor [weak self] in
-                guard let self, self.isRecording else { return }
+            let service = self
+            Task { @MainActor in
+                guard let service, service.isRecording else { return }
                 switch type {
                 case .began:
-                    self.pauseRecording()
-                    self.interruptionError = "系统中断（如来电），录音已自动暂停"
+                    service.pauseRecording()
+                    service.interruptionError = "系统中断（如来电），录音已自动暂停"
                 case .ended:
                     if shouldResume {
-                        self.resumeRecording()
+                        service.resumeRecording()
                     } else {
-                        self.interruptionError = "中断结束，请点击「继续」恢复录音"
+                        service.interruptionError = "中断结束，请点击「继续」恢复录音"
                     }
                 @unknown default:
                     break
@@ -402,19 +434,20 @@ final class AudioRecorderService: ObservableObject {
             object: audioEngine,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.isRecording, let engine = self.audioEngine else { return }
+            let service = self
+            Task { @MainActor in
+                guard let service, service.isRecording, let engine = service.audioEngine else { return }
                 let newFormat = engine.inputNode.outputFormat(forBus: 0)
-                self.installAudioTap(on: engine, format: newFormat)
-                if !self.isPaused, !engine.isRunning {
+                service.installAudioTap(on: engine, format: newFormat)
+                if !service.isPaused, !engine.isRunning {
                     do {
                         try AVAudioSession.sharedInstance().setActive(true)
                         engine.prepare()
                         try engine.start()
-                        self.interruptionError = nil
+                        service.interruptionError = nil
                     } catch {
-                        self.isPaused = true
-                        self.interruptionError = "音频设备切换导致录音暂停：\(error.localizedDescription)"
+                        service.isPaused = true
+                        service.interruptionError = "音频设备切换导致录音暂停：\(error.localizedDescription)"
                     }
                 }
             }

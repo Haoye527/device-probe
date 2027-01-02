@@ -118,7 +118,7 @@ final class AppleSpeechEngine {
                 if let dst = buffer.floatChannelData?[0] {
                     samples[pos..<(pos + count)].withUnsafeBufferPointer { src in
                         if let base = src.baseAddress {
-                            dst.initialize(from: base, count: count)
+                            dst.update(from: base, count: count)
                         }
                     }
                 }
@@ -129,18 +129,16 @@ final class AppleSpeechEngine {
         request.endAudio()
 
         return try await withCheckedThrowingContinuation { continuation in
-            let lock = NSLock()
-            var finished = false
+            // 完成标记与识别任务都放进带锁盒子：回调在系统队列执行，
+            // 不捕获修改局部 var，任务引用保留到完成才释放，避免被提前取消。
+            let state = RecognitionState()
 
             func complete(_ result: Result<[TinyASRBridge.ASRWordToken], Error>) {
-                lock.lock()
-                defer { lock.unlock() }
-                guard !finished else { return }
-                finished = true
+                guard state.claimFinish() else { return }
                 continuation.resume(with: result)
             }
 
-            _ = recognizer.recognitionTask(with: request) { result, error in
+            let task = recognizer.recognitionTask(with: request) { result, error in
                 if let error {
                     // 静音段无语音时 Apple Speech 会报 1110 / "No speech detected"，视作空段而非失败
                     let nsErr = error as NSError
@@ -163,6 +161,34 @@ final class AppleSpeechEngine {
                     complete(.success(tokens))
                 }
             }
+            state.retain(task)
+        }
+    }
+
+    /// 识别任务的线程安全状态盒：只允许完成一次，并持有任务引用到完成。
+    private final class RecognitionState: @unchecked Sendable {
+        private let lock = NSLock()
+        private var finished = false
+        private var task: SFSpeechRecognitionTask?
+
+        func retain(_ task: SFSpeechRecognitionTask) {
+            lock.lock()
+            defer { lock.unlock() }
+            if finished {
+                task.cancel()
+            } else {
+                self.task = task
+            }
+        }
+
+        /// 第一次调用返回 true 并释放任务引用，之后返回 false。
+        func claimFinish() -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            if finished { return false }
+            finished = true
+            task = nil
+            return true
         }
     }
 
