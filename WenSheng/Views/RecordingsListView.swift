@@ -320,14 +320,19 @@ struct RecordingsListView: View {
                             description: Text(jumpFilter != nil ? "点击下方按钮可切回查看全部历史日期" : "可切换上方范围/分类胶囊或清空搜索词")
                         )
                         if jumpFilter != nil {
-                            Button("查看全部日期") {
+                            Button {
                                 withAnimation(.easeInOut(duration: 0.15)) {
                                     jumpFilter = nil
                                 }
+                            } label: {
+                                Text("查看全部日期")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundStyle(AppTheme.inkForeground)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(AppTheme.ink, in: Capsule())
                             }
-                            .buttonStyle(.borderedProminent)
-                            .tint(AppTheme.ink)
-                            .controlSize(.small)
+                            .buttonStyle(.plain)
                         }
                     }
                     .listRowBackground(Color.clear)

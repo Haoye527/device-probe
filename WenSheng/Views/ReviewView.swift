@@ -287,12 +287,17 @@ struct ReviewView: View {
                     Text("当天已有 \(dayRecordings.count) 条录音、\(dayNotes.count) 条手记，点击生成当日 AI 概览与分类总结。")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
-                    Button("生成当日回顾") {
+                    Button {
                         generateReview()
+                    } label: {
+                        Text("生成当日回顾")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(AppTheme.inkForeground)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 6)
+                            .background(AppTheme.ink, in: Capsule())
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(AppTheme.ink)
-                    .controlSize(.small)
+                    .buttonStyle(.plain)
                 }
             } else {
                 Text("当天还没有录音或手记，可点击右上角「手记」快速记一笔。")

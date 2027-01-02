@@ -4,7 +4,7 @@ import Combine
 import CryptoKit
 import UIKit
 
-enum BackupContentMode: String, CaseIterable, Codable, Identifiable {
+enum BackupContentMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case textOnly = "仅文字"
     case audioOnly = "仅录音"
     case both = "文字和录音都备份"
@@ -30,7 +30,41 @@ private struct BackupManifest: Codable {
     var dayReviewSignatures: [String: String] = [:]
 }
 
-struct BackupRunReport {
+private struct RecordingBackupSnapshot: Sendable {
+    let idString: String
+    let shortID: String
+    let dayKey: String
+    let timeHMS: String
+    let fullTime: String
+    let title: String
+    let durationLabel: String
+    let category: String
+    let languageLabel: String
+    let isStarred: Bool
+    let engineName: String
+    let hasTextPayload: Bool
+    let audioFileName: String?
+    let audioFileURL: URL?
+    let analyses: [(template: String, content: String)]
+    let todos: [(title: String, isCompleted: Bool)]
+    let bookmarks: [(clockTime: String, note: String)]
+    let segments: [(clockTime: String, speaker: String, text: String)]
+}
+
+private struct NoteBackupSnapshot: Sendable {
+    let dayKey: String
+    let timeHM: String
+    let createdAt: Date
+    let content: String
+}
+
+private struct ReviewBackupSnapshot: Sendable {
+    let dayKey: String
+    let overviewMarkdown: String
+    let categoryCards: [DailyReviewCategoryCard]
+}
+
+struct BackupRunReport: Sendable {
     let textCount: Int
     let audioCount: Int
     let reviewDayCount: Int
@@ -54,6 +88,7 @@ struct BackupRunReport {
 
 /// 每日增量自动备份服务：支持默认写入「文件 -> 我的 iPhone -> 闻声/WenShengBackups」，
 /// 或通过系统文件夹选择器绑定「iCloud 云盘」等任意目录（无需付费开发者 iCloud Entitlements）。
+/// 在 `@MainActor` 提取不可变快照后，所有磁盘写入与音频拷贝均在后台 `Task.detached` 执行，避免卡顿主线程。
 @MainActor
 final class BackupService: ObservableObject {
     @Published var autoDailyBackupEnabled: Bool {
@@ -93,6 +128,12 @@ final class BackupService: ObservableObject {
     private static let timeHMFormatter: DateFormatter = {
         let f = DateFormatter()
         f.dateFormat = "HHmm"
+        return f
+    }()
+
+    private static let timeHMSFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "HHmmss"
         return f
     }()
 
@@ -142,7 +183,6 @@ final class BackupService: ObservableObject {
         customFolderName = ""
     }
 
-    /// 跨天或当日尚未完成自动备份时调用；也可在有新增转写后自动做轻量化当日增量同步。
     func runDailyAutoBackupIfNeeded(modelContext: ModelContext, forceTodayIncremental: Bool = false) async {
         guard autoDailyBackupEnabled, !isBackingUp else { return }
         let todayKey = dayKeyString(for: Date())
@@ -165,19 +205,84 @@ final class BackupService: ObservableObject {
             let notes = (try? modelContext.fetch(FetchDescriptor<DailyJournalNote>())) ?? []
             let reviews = (try? modelContext.fetch(FetchDescriptor<DailyReviewRecord>())) ?? []
 
-            let activeRecordings = recordings.filter { !$0.isDeleted }
-            let report = try executeBackupWrite(
-                recordings: activeRecordings,
-                notes: notes,
-                reviews: reviews,
-                mode: contentMode
-            )
+            let recSnapshots: [RecordingBackupSnapshot] = recordings
+                .filter { !$0.isDeleted }
+                .map { item in
+                    let sortedAnalyses = item.analyses
+                        .sorted { $0.updatedAt > $1.updatedAt }
+                        .map { (template: $0.templateRaw, content: $0.contentMarkdown) }
+                    let sortedTodos = item.todos.map { (title: $0.title, isCompleted: $0.isCompleted) }
+                    let sortedBookmarks = item.bookmarks
+                        .sorted { $0.timestamp < $1.timestamp }
+                        .map { (clockTime: formatClockTime(base: item.createdAt, offset: $0.timestamp), note: $0.note) }
+                    let sortedSegments = item.segments
+                        .sorted { $0.startTime < $1.startTime }
+                        .map { (clockTime: formatClockTime(base: item.createdAt, offset: $0.startTime), speaker: $0.speakerLabel, text: $0.text) }
+                    let langLabel = item.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: item.languageCode)
+
+                    return RecordingBackupSnapshot(
+                        idString: item.id.uuidString,
+                        shortID: String(item.id.uuidString.prefix(4)),
+                        dayKey: dayKeyString(for: item.createdAt),
+                        timeHMS: Self.timeHMSFormatter.string(from: item.createdAt),
+                        fullTime: Self.fullTimeFormatter.string(from: item.createdAt),
+                        title: item.title,
+                        durationLabel: formatTime(item.duration),
+                        category: item.category,
+                        languageLabel: langLabel,
+                        isStarred: item.isStarred,
+                        engineName: item.transcriptionEngineName,
+                        hasTextPayload: item.hasValidTranscript || !item.analyses.isEmpty || !item.todos.isEmpty,
+                        audioFileName: item.audioFileName,
+                        audioFileURL: item.audioFileURL,
+                        analyses: sortedAnalyses,
+                        todos: sortedTodos,
+                        bookmarks: sortedBookmarks,
+                        segments: sortedSegments
+                    )
+                }
+
+            let noteSnapshots = notes.map {
+                NoteBackupSnapshot(
+                    dayKey: $0.dayKey,
+                    timeHM: Self.timeHMFormatter.string(from: $0.updatedAt),
+                    createdAt: $0.createdAt,
+                    content: $0.content
+                )
+            }
+
+            let reviewSnapshots = reviews.map {
+                ReviewBackupSnapshot(
+                    dayKey: $0.dayKey,
+                    overviewMarkdown: $0.overviewMarkdown,
+                    categoryCards: $0.categoryCards
+                )
+            }
+
+            let mode = contentMode
+            let bookmarkData = UserDefaults.standard.data(forKey: Self.bookmarkKey)
+            let customName = customFolderName
+
+            let outcome = try await Task.detached(priority: .utility) {
+                try Self.executeBackupWriteOffMain(
+                    recordings: recSnapshots,
+                    notes: noteSnapshots,
+                    reviews: reviewSnapshots,
+                    mode: mode,
+                    bookmarkData: bookmarkData,
+                    customFolderName: customName
+                )
+            }.value
+
+            if let refreshedBookmark = outcome.refreshedBookmarkData {
+                UserDefaults.standard.set(refreshedBookmark, forKey: Self.bookmarkKey)
+            }
 
             let now = Date()
             lastBackupDayKey = dayKeyString(for: now)
             lastBackupTime = now
-            lastBackupStatus = "\(Self.fullTimeFormatter.string(from: now)) · \(report.summaryText)"
-            return report
+            lastBackupStatus = "\(Self.fullTimeFormatter.string(from: now)) · \(outcome.report.summaryText)"
+            return outcome.report
         } catch {
             let prefix = isAutomatic ? "自动备份失败" : "备份失败"
             lastBackupStatus = "\(prefix)：\(error.localizedDescription)"
@@ -191,35 +296,37 @@ final class BackupService: ObservableObject {
         }
     }
 
-    // MARK: - 内部文件写入
+    // MARK: - 后台线程安全文件写入
 
-    private func resolveDestinationURL() throws -> (url: URL, isSecurityScoped: Bool, label: String) {
-        if let bookmarkData = UserDefaults.standard.data(forKey: Self.bookmarkKey) {
+    private nonisolated static func resolveDestinationURL(
+        bookmarkData: Data?,
+        customFolderName: String
+    ) throws -> (url: URL, isSecurityScoped: Bool, label: String, refreshedBookmark: Data?) {
+        if let bookmarkData {
             var isStale = false
             let resolved = try URL(resolvingBookmarkData: bookmarkData, options: [], relativeTo: nil, bookmarkDataIsStale: &isStale)
+            var refreshed: Data? = nil
             if isStale {
                 let accessed = resolved.startAccessingSecurityScopedResource()
                 defer { if accessed { resolved.stopAccessingSecurityScopedResource() } }
-                if let refreshed = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil) {
-                    UserDefaults.standard.set(refreshed, forKey: Self.bookmarkKey)
-                }
+                refreshed = try? resolved.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
             }
-            return (resolved, true, customFolderName.isEmpty ? resolved.lastPathComponent : customFolderName)
+            return (resolved, true, customFolderName.isEmpty ? resolved.lastPathComponent : customFolderName, refreshed)
         }
 
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let defaultDir = docs.appendingPathComponent("WenShengBackups", isDirectory: true)
         try FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
-        return (defaultDir, false, "文件 App/WenShengBackups")
+        return (defaultDir, false, "文件 App/WenShengBackups", nil)
     }
 
-    private func manifestURL() -> URL {
+    private nonisolated static func manifestURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
         return appSupport.appendingPathComponent("WenShengBackupManifest.json")
     }
 
-    private func loadManifest() -> BackupManifest {
+    private nonisolated static func loadManifest() -> BackupManifest {
         let url = manifestURL()
         guard let data = try? Data(contentsOf: url),
               let decoded = try? JSONDecoder().decode(BackupManifest.self, from: data) else {
@@ -228,18 +335,20 @@ final class BackupService: ObservableObject {
         return decoded
     }
 
-    private func saveManifest(_ manifest: BackupManifest) {
+    private nonisolated static func saveManifest(_ manifest: BackupManifest) {
         guard let data = try? JSONEncoder().encode(manifest) else { return }
         try? data.write(to: manifestURL(), options: .atomic)
     }
 
-    private func executeBackupWrite(
-        recordings: [RecordingItem],
-        notes: [DailyJournalNote],
-        reviews: [DailyReviewRecord],
-        mode: BackupContentMode
-    ) throws -> BackupRunReport {
-        let target = try resolveDestinationURL()
+    private nonisolated static func executeBackupWriteOffMain(
+        recordings: [RecordingBackupSnapshot],
+        notes: [NoteBackupSnapshot],
+        reviews: [ReviewBackupSnapshot],
+        mode: BackupContentMode,
+        bookmarkData: Data?,
+        customFolderName: String
+    ) throws -> (report: BackupRunReport, refreshedBookmarkData: Data?) {
+        let target = try resolveDestinationURL(bookmarkData: bookmarkData, customFolderName: customFolderName)
         let rootURL = target.url
         let scoped = target.isSecurityScoped ? rootURL.startAccessingSecurityScopedResource() : false
         defer {
@@ -257,14 +366,13 @@ final class BackupService: ObservableObject {
         var reviewDayCount = 0
 
         for item in recordings {
-            let key = item.id.uuidString
-            var record = manifest.recordingRecords[key] ?? BackupItemFingerprint(textSignature: "", audioFileName: "")
-            let dayFolder = rootURL.appendingPathComponent(dayKeyString(for: item.createdAt), isDirectory: true)
-            let safeBase = Self.sanitizedFileBase("\(Self.timeHMFormatter.string(from: item.createdAt))_\(item.title)")
+            var record = manifest.recordingRecords[item.idString] ?? BackupItemFingerprint(textSignature: "", audioFileName: "")
+            let dayFolder = rootURL.appendingPathComponent(item.dayKey, isDirectory: true)
+            let safeBase = "\(sanitizedFileBase("\(item.timeHMS)_\(item.title)"))_\(item.shortID)"
 
-            if mode.includesText && (item.hasValidTranscript || !item.analyses.isEmpty || !item.todos.isEmpty) {
+            if mode.includesText && item.hasTextPayload {
                 let markdown = buildRecordingMarkdown(item)
-                let signature = "\(item.title)|\(item.category)|\(item.isStarred)|\(Self.stableDigest(markdown))"
+                let signature = "\(item.title)|\(item.category)|\(item.isStarred)|\(stableDigest(markdown))"
                 if record.textSignature != signature {
                     let textDir = dayFolder.appendingPathComponent("文字", isDirectory: true)
                     try fm.createDirectory(at: textDir, withIntermediateDirectories: true)
@@ -292,7 +400,7 @@ final class BackupService: ObservableObject {
                 audioCount += 1
             }
 
-            manifest.recordingRecords[key] = record
+            manifest.recordingRecords[item.idString] = record
         }
 
         if mode.includesText {
@@ -306,7 +414,7 @@ final class BackupService: ObservableObject {
                 let markdown = buildDailyReviewMarkdown(dayKey: dayKey, review: review, notes: dayNotes)
                 guard !markdown.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
 
-                let sig = Self.stableDigest(markdown)
+                let sig = stableDigest(markdown)
                 if manifest.dayReviewSignatures[dayKey] != sig {
                     let textDir = rootURL
                         .appendingPathComponent(dayKey, isDirectory: true)
@@ -321,36 +429,37 @@ final class BackupService: ObservableObject {
         }
 
         saveManifest(manifest)
-        return BackupRunReport(
+        let report = BackupRunReport(
             textCount: textCount,
             audioCount: audioCount,
             reviewDayCount: reviewDayCount,
             destinationLabel: target.label,
             skippedReason: nil
         )
+        return (report, target.refreshedBookmark)
     }
 
-    private func buildRecordingMarkdown(_ item: RecordingItem) -> String {
+    private nonisolated static func buildRecordingMarkdown(_ item: RecordingBackupSnapshot) -> String {
         var lines: [String] = []
         lines.append("# \(item.title)")
         lines.append("")
-        lines.append("- **时间**：\(Self.fullTimeFormatter.string(from: item.createdAt))")
-        lines.append("- **时长**：\(formatTime(item.duration))")
+        lines.append("- **时间**：\(item.fullTime)")
+        lines.append("- **时长**：\(item.durationLabel)")
         lines.append("- **分类**：\(item.category)")
-        lines.append("- **语种**：\(item.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: item.languageCode))")
+        lines.append("- **语种**：\(item.languageLabel)")
         if item.isStarred {
             lines.append("- **标星**：重点记录")
         }
-        if !item.transcriptionEngineName.isEmpty {
-            lines.append("- **识别引擎**：\(item.transcriptionEngineName)")
+        if !item.engineName.isEmpty {
+            lines.append("- **识别引擎**：\(item.engineName)")
         }
         lines.append("")
 
         if !item.analyses.isEmpty {
             lines.append("## AI 摘要")
-            for record in item.analyses.sorted(by: { $0.updatedAt > $1.updatedAt }) {
-                lines.append("### \(record.templateRaw)")
-                lines.append(record.contentMarkdown)
+            for record in item.analyses {
+                lines.append("### \(record.template)")
+                lines.append(record.content)
                 lines.append("")
             }
         }
@@ -365,28 +474,27 @@ final class BackupService: ObservableObject {
 
         if !item.bookmarks.isEmpty {
             lines.append("## 重点标记")
-            for bm in item.bookmarks.sorted(by: { $0.timestamp < $1.timestamp }) {
-                lines.append("- [\(formatClockTime(base: item.createdAt, offset: bm.timestamp))] \(bm.note)")
+            for bm in item.bookmarks {
+                lines.append("- [\(bm.clockTime)] \(bm.note)")
             }
             lines.append("")
         }
 
         if !item.segments.isEmpty {
             lines.append("## 逐字稿")
-            for seg in item.segments.sorted(by: { $0.startTime < $1.startTime }) {
-                let ts = formatClockTime(base: item.createdAt, offset: seg.startTime)
-                let spk = seg.speakerLabel.isEmpty ? "" : " **[\(seg.speakerLabel)]**"
-                lines.append("- `\(ts)`\(spk) \(seg.text)")
+            for seg in item.segments {
+                let spk = seg.speaker.isEmpty ? "" : " **[\(seg.speaker)]**"
+                lines.append("- `\(seg.clockTime)`\(spk) \(seg.text)")
             }
             lines.append("")
         }
         return lines.joined(separator: "\n")
     }
 
-    private func buildDailyReviewMarkdown(
+    private nonisolated static func buildDailyReviewMarkdown(
         dayKey: String,
-        review: DailyReviewRecord?,
-        notes: [DailyJournalNote]
+        review: ReviewBackupSnapshot?,
+        notes: [NoteBackupSnapshot]
     ) -> String {
         var lines: [String] = ["# \(dayKey) 每日回顾与手记", ""]
         if let review {
@@ -406,23 +514,23 @@ final class BackupService: ObservableObject {
         if !notes.isEmpty {
             lines.append("## 当日手记")
             for note in notes {
-                lines.append("- **\(Self.timeHMFormatter.string(from: note.updatedAt))**：\(note.content)")
+                lines.append("- **\(note.timeHM)**：\(note.content)")
             }
             lines.append("")
         }
         return lines.joined(separator: "\n")
     }
 
-    private static func stableDigest(_ text: String) -> String {
+    private nonisolated static func stableDigest(_ text: String) -> String {
         let digest = SHA256.hash(data: Data(text.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    private static func sanitizedFileBase(_ raw: String) -> String {
+    private nonisolated static func sanitizedFileBase(_ raw: String) -> String {
         let invalid = CharacterSet(charactersIn: "/\\:?%*|\"<>")
         let parts = raw.components(separatedBy: invalid)
         let joined = parts.joined(separator: "_").trimmingCharacters(in: .whitespacesAndNewlines)
-        let clipped = String(joined.prefix(48))
+        let clipped = String(joined.prefix(40))
         return clipped.isEmpty ? "录音" : clipped
     }
 }

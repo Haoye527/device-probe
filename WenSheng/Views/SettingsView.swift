@@ -814,12 +814,17 @@ struct OfflineModelsDetailView: View {
                 }
                 .buttonStyle(.plain)
             } else {
-                Button("下载") {
+                Button {
                     Task { await modelManager.download(model) }
+                } label: {
+                    Text("下载")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.inkForeground)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(AppTheme.ink, in: Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.ink)
-                .controlSize(.small)
+                .buttonStyle(.plain)
             }
         }
     }

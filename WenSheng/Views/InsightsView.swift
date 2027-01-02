@@ -520,7 +520,13 @@ struct InsightsView: View {
             return
         }
 
-        let priorHistory = messages.map { (role: $0.role == .user ? "user" : "assistant", content: $0.content) }
+        let priorHistory = messages
+            .filter {
+                !$0.content.hasPrefix("请求失败：")
+                    && $0.content != "（已停止生成）"
+                    && !$0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            .map { (role: $0.role == .user ? "user" : "assistant", content: $0.content) }
         messages.append(InsightMessage(role: .user, content: q))
         let assistantMsg = InsightMessage(role: .assistant, content: "")
         let assistantID = assistantMsg.id

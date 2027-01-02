@@ -38,12 +38,6 @@ struct MainTabView: View {
                         },
                         onRecordingCompleted: {
                             selectedTab = 1
-                            Task {
-                                await backupService.runDailyAutoBackupIfNeeded(
-                                    modelContext: modelContext,
-                                    forceTodayIncremental: true
-                                )
-                            }
                         }
                     )
                     .tabItem { Label("录音", systemImage: "mic.fill") }
@@ -141,7 +135,9 @@ struct MainTabView: View {
                 .gesture(
                     DragGesture(minimumDistance: 28)
                         .onEnded { value in
-                            if value.translation.width < -64, abs(value.translation.height) < 50 {
+                            if value.startLocation.x > 260,
+                               value.translation.width < -64,
+                               abs(value.translation.height) < 50 {
                                 withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
                                     showDrawer = false
                                 }
@@ -173,6 +169,14 @@ struct MainTabView: View {
                         forceTodayIncremental: true
                     )
                 }
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .wenShengLiveFinalizeCompleted)) { _ in
+            Task {
+                await backupService.runDailyAutoBackupIfNeeded(
+                    modelContext: modelContext,
+                    forceTodayIncremental: true
+                )
             }
         }
         .sheet(isPresented: $showTrashSheet) {
@@ -240,12 +244,17 @@ struct MiniTranscriptionBar: View {
             Spacer()
 
             if let missing = queueManager.missingModel {
-                Button("下载 \(String(format: "%.0fMB", missing.sizeMB))") {
+                Button {
                     queueManager.downloadMissingAndResume(modelManager: modelManager)
+                } label: {
+                    Text("下载 \(String(format: "%.0fMB", missing.sizeMB))")
+                        .font(.caption.weight(.semibold))
+                        .foregroundStyle(AppTheme.inkForeground)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(AppTheme.ink, in: Capsule())
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(AppTheme.ink)
-                .controlSize(.small)
+                .buttonStyle(.plain)
 
                 Button {
                     queueManager.skipCurrentMissing(modelManager: modelManager)

@@ -195,12 +195,17 @@ struct RecordingDetailView: View {
                         }
                         if audioExists {
                             HStack(spacing: 8) {
-                                Button("重试") {
+                                Button {
                                     retranscribe(languageCode: recording.languageCode, engine: nil)
+                                } label: {
+                                    Text("重试")
+                                        .font(.caption2.weight(.semibold))
+                                        .foregroundStyle(AppTheme.inkForeground)
+                                        .padding(.horizontal, 10)
+                                        .padding(.vertical, 4)
+                                        .background(AppTheme.ink, in: Capsule())
                                 }
-                                .buttonStyle(.borderedProminent)
-                                .tint(AppTheme.ink)
-                                .controlSize(.mini)
+                                .buttonStyle(.plain)
 
                                 Menu("换引擎重转") {
                                     ForEach(ASREngineType.allCases) { eng in
@@ -226,10 +231,17 @@ struct RecordingDetailView: View {
                     Text("逐字稿已修订，建议重新生成 AI 摘要")
                         .font(.caption)
                     Spacer()
-                    Button("重新分析") { runAIAnalysis() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(AppTheme.ink)
-                        .controlSize(.mini)
+                    Button {
+                        runAIAnalysis()
+                    } label: {
+                        Text("重新分析")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(AppTheme.inkForeground)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(AppTheme.ink, in: Capsule())
+                    }
+                    .buttonStyle(.plain)
                 }
                 .padding(8)
                 .background(AppTheme.accent.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))

@@ -3,6 +3,10 @@ import Combine
 import SwiftData
 import UIKit
 
+extension Notification.Name {
+    static let wenShengLiveFinalizeCompleted = Notification.Name("WenShengLiveFinalizeCompleted")
+}
+
 struct TranscriptionFailureBanner: Identifiable, Equatable {
     let id = UUID()
     let recordingID: UUID
@@ -148,7 +152,10 @@ final class TranscriptionQueueManager: ObservableObject {
         let shouldAICorrect = autoAICorrect && aiService != nil && !item.segments.isEmpty
         let shouldSuggestTitle = !item.isManualTitle && !item.segments.isEmpty
         let needsCompression = item.audioFileURL?.pathExtension.lowercased() == "caf"
-        guard shouldAICorrect || shouldSuggestTitle || needsCompression else { return }
+        guard shouldAICorrect || shouldSuggestTitle || needsCompression else {
+            NotificationCenter.default.post(name: .wenShengLiveFinalizeCompleted, object: nil)
+            return
+        }
 
         let ai = aiService
         let audioURL = item.audioFileURL
@@ -156,6 +163,7 @@ final class TranscriptionQueueManager: ObservableObject {
         Task {
             defer {
                 endScopedBackgroundTask(bgToken)
+                NotificationCenter.default.post(name: .wenShengLiveFinalizeCompleted, object: nil)
             }
             if shouldAICorrect, let ai {
                 _ = try? await ai.correctTranscriptSegments(item.segments)

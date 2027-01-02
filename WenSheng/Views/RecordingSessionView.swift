@@ -37,7 +37,7 @@ struct RecordingSessionView: View {
                             .frame(width: 8, height: 8)
                         Text(
                             !recorder.isRecording
-                            ? "离线 VAD 就绪"
+                            ? (queueManager.engineType == .tinyASR ? "离线 VAD 就绪" : "\(queueManager.engineType.shortTitle) 就绪")
                             : (recorder.isPaused
                                ? "录音已暂停"
                                : (recorder.isVoiceDetected ? "检测到人声" : "静音过滤中"))

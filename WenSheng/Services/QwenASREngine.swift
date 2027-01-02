@@ -284,8 +284,9 @@ final class QwenASREngine: @unchecked Sendable {
 
         var count: Int { slots.count }
 
-        func acquire() async -> (index: Int, credential: ResolvedCredential) {
+        func acquire() async throws -> (index: Int, credential: ResolvedCredential) {
             while true {
+                try Task.checkCancellation()
                 let now = Date()
                 if totalInFlight < dynamicConcurrentLimit {
                     let healthyIndices = slots.indices.filter { idx in
@@ -302,7 +303,7 @@ final class QwenASREngine: @unchecked Sendable {
                 }
                 let earliest = slots.compactMap { $0.cooldownUntil }.min() ?? now.addingTimeInterval(0.35)
                 let waitSeconds = min(max(earliest.timeIntervalSince(now), 0.12), 2.5)
-                try? await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
+                try await Task.sleep(nanoseconds: UInt64(waitSeconds * 1_000_000_000))
             }
         }
 
@@ -533,7 +534,7 @@ final class QwenASREngine: @unchecked Sendable {
 
         for attempt in 0..<maxAttempts {
             try Task.checkCancellation()
-            let slot = await pool.acquire()
+            let slot = try await pool.acquire()
             do {
                 let res = try await callMultimodalASR(
                     wavData: wavData,
