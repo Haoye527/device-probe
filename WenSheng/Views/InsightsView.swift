@@ -139,8 +139,8 @@ struct InsightsView: View {
                 }
             }
             .toolbar {
-                if !messages.isEmpty {
-                    ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .topBarTrailing) {
+                    if !messages.isEmpty {
                         Button("清空") {
                             activeTask?.cancel()
                             activeTask = nil

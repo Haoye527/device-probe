@@ -244,7 +244,7 @@ struct RecordingSessionView: View {
 
             Text(text)
                 .font(.body)
-                .foregroundStyle(isPartial ? .secondary : .primary)
+                .foregroundStyle(isPartial ? Color.secondary : Color.primary)
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
     }

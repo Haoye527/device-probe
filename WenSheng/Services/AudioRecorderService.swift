@@ -342,9 +342,10 @@ final class AudioRecorderService: ObservableObject {
     private func startTimer() {
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
+            let service = self
             Task { @MainActor in
-                guard let self, self.isRecording, !self.isPaused else { return }
-                self.elapsedTime += 0.5
+                guard let service, service.isRecording, !service.isPaused else { return }
+                service.elapsedTime += 0.5
             }
         }
     }

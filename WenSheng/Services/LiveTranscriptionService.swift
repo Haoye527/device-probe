@@ -49,9 +49,7 @@ final class LiveTranscriptionService: ObservableObject {
                 // 只有中文包时直接用简体中文，避免 TinyLID 误识别或丢失前 3 秒上下文
                 statusText = "正在聆听（简体中文）…"
                 detectedLanguage = "zh-Hans"
-                core.start(modelDirectory: dir, pack: downloaded[0], languageCode: "zh-Hans") { [weak self] event in
-                    Task { @MainActor in self?.apply(event) }
-                }
+                core.start(modelDirectory: dir, pack: downloaded[0], languageCode: "zh-Hans", onEvent: makeEventRelay())
                 return
             }
             guard lidReady else {
@@ -63,9 +61,7 @@ final class LiveTranscriptionService: ObservableObject {
                 return
             }
             statusText = "正在聆听，自动识别语种中…"
-            core.startAuto(modelDirectory: dir, downloadedPacks: downloaded) { [weak self] event in
-                Task { @MainActor in self?.apply(event) }
-            }
+            core.startAuto(modelDirectory: dir, downloadedPacks: downloaded, onEvent: makeEventRelay())
             return
         }
 
@@ -82,9 +78,7 @@ final class LiveTranscriptionService: ObservableObject {
             return
         }
         statusText = "正在聆听…"
-        core.start(modelDirectory: dir, pack: pack, languageCode: languageCode) { [weak self] event in
-            Task { @MainActor in self?.apply(event) }
-        }
+        core.start(modelDirectory: dir, pack: pack, languageCode: languageCode, onEvent: makeEventRelay())
     }
 
     /// 由录音 tap 线程直接调用，内部切串行队列，不阻塞主线程与音频线程。
@@ -93,24 +87,31 @@ final class LiveTranscriptionService: ObservableObject {
     }
 
     func finish() {
-        core.finish(onEvent: { [weak self] event in
-            Task { @MainActor in self?.apply(event) }
-        }, completion: nil)
+        core.finish(onEvent: makeEventRelay(), completion: nil)
     }
 
     /// 等待流式会话彻底刷完并释放 C 模型内存后，再返回最终识别语种，避免与离线转写双模型并发占满内存。
     func finishAndWait() async -> String? {
-        await withCheckedContinuation { continuation in
-            core.finish(onEvent: { [weak self] event in
-                Task { @MainActor in self?.apply(event) }
-            }, completion: { [weak self] detected in
+        let relay = makeEventRelay()
+        return await withCheckedContinuation { continuation in
+            core.finish(onEvent: relay, completion: { [weak self] detected in
+                let service = self
                 Task { @MainActor in
                     if let detected {
-                        self?.detectedLanguage = detected
+                        service?.detectedLanguage = detected
                     }
-                    continuation.resume(returning: self?.detectedLanguage ?? detected)
+                    continuation.resume(returning: service?.detectedLanguage ?? detected)
                 }
             })
+        }
+    }
+
+    private nonisolated func makeEventRelay() -> @Sendable (LiveCore.Event) -> Void {
+        { [weak self] event in
+            let service = self
+            Task { @MainActor in
+                service?.apply(event)
+            }
         }
     }
 

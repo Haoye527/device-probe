@@ -208,20 +208,21 @@ final class AudioPlayerService: NSObject, ObservableObject {
     private func startTimer() {
         stopTimer()
         timer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: true) { [weak self] _ in
+            let service = self
             Task { @MainActor in
-                guard let self, let player = self.player else { return }
+                guard let service, let player = service.player else { return }
                 let now = player.currentTime
-                if !self.isScrubbing, abs(self.currentTime - now) >= 0.06 {
-                    self.currentTime = now
+                if !service.isScrubbing, abs(service.currentTime - now) >= 0.06 {
+                    service.currentTime = now
                 }
-                self.updateActiveSegment(for: now)
+                service.updateActiveSegment(for: now)
                 if !player.isPlaying {
-                    self.isPlaying = false
-                    self.stopTimer()
-                    self.updateNowPlayingInfo()
+                    service.isPlaying = false
+                    service.stopTimer()
+                    service.updateNowPlayingInfo()
                     return
                 }
-                self.jumpPastSilenceIfNeeded()
+                service.jumpPastSilenceIfNeeded()
             }
         }
     }
@@ -236,31 +237,35 @@ final class AudioPlayerService: NSObject, ObservableObject {
         remoteCommandsConfigured = true
         let center = MPRemoteCommandCenter.shared()
         center.playCommand.addTarget { [weak self] _ in
+            let service = self
             Task { @MainActor in
-                guard let self, self.hasAudio, !self.isPlaying else { return }
-                self.toggle()
+                guard let service, service.hasAudio, !service.isPlaying else { return }
+                service.toggle()
             }
             return .success
         }
         center.pauseCommand.addTarget { [weak self] _ in
+            let service = self
             Task { @MainActor in
-                guard let self, self.hasAudio, self.isPlaying else { return }
-                self.toggle()
+                guard let service, service.hasAudio, service.isPlaying else { return }
+                service.toggle()
             }
             return .success
         }
         center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            let service = self
             Task { @MainActor in
-                guard let self, self.hasAudio else { return }
-                self.toggle()
+                guard let service, service.hasAudio else { return }
+                service.toggle()
             }
             return .success
         }
         center.changePlaybackPositionCommand.addTarget { [weak self] event in
             guard let posEvent = event as? MPChangePlaybackPositionCommandEvent else { return .commandFailed }
             let target = posEvent.positionTime
+            let service = self
             Task { @MainActor in
-                self?.seek(to: target)
+                service?.seek(to: target)
             }
             return .success
         }

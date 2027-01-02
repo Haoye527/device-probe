@@ -58,6 +58,86 @@ struct RecordingDetailView: View {
     }
 
     var body: some View {
+        detailContentWithLifecycle
+            .alert("编辑逐字稿", isPresented: Binding(
+                get: { editingSegment != nil },
+                set: { if !$0 { editingSegment = nil } }
+            )) {
+                TextField("修正文字", text: $editBuffer)
+                Button("保存") {
+                    editingSegment?.text = editBuffer
+                    recording.transcriptEdited = true
+                    recording.refreshPreviewSnippet()
+                    try? recording.modelContext?.save()
+                    editingSegment = nil
+                    rebuildExportCache()
+                }
+                Button("取消", role: .cancel) { editingSegment = nil }
+            }
+            .alert("重命名录音", isPresented: $showRenameAlert) {
+                TextField("输入标题", text: $renameBuffer)
+                Button("保存") {
+                    let clean = renameBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        recording.title = clean
+                        try? recording.modelContext?.save()
+                        rebuildExportCache()
+                    }
+                }
+                Button("取消", role: .cancel) {}
+            }
+            .alert("添加待办事项", isPresented: $showAddTodoAlert) {
+                TextField("输入待办内容", text: $newTodoTitle)
+                Button("添加") {
+                    let clean = newTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !clean.isEmpty {
+                        recording.todos.append(ActionItem(title: clean))
+                        try? recording.modelContext?.save()
+                    }
+                    newTodoTitle = ""
+                }
+                Button("取消", role: .cancel) { newTodoTitle = "" }
+            }
+    }
+
+    private var detailContentWithLifecycle: some View {
+        detailBodyStack
+            .padding([.horizontal, .top])
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .background(Color(.systemGroupedBackground))
+            .navigationTitle(recording.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { detailToolbar }
+            .onAppear {
+                if audioExists, recording.isAudioCleaned {
+                    recording.isAudioCleaned = false
+                }
+                if recording.previewSnippet.isEmpty, !recording.segments.isEmpty {
+                    recording.refreshPreviewSnippet()
+                }
+                player.load(url: audioExists ? recording.audioFileURL : nil, title: recording.title)
+                rebuildCachedData()
+                extractWaveformIfMissing()
+            }
+            .onChange(of: recording.segments.count) { _, _ in
+                rebuildCachedData()
+            }
+            .onChange(of: recording.analyses.count) { _, _ in
+                rebuildExportCache()
+            }
+            .onChange(of: transcriptSearchQuery) { _, newQuery in
+                updateTranscriptMatches(query: newQuery)
+            }
+            .onReceive(player.$activeSegmentID.removeDuplicates()) { newID in
+                activeSegmentID = newID
+            }
+            .onDisappear {
+                analysisTask?.cancel()
+                player.stop()
+            }
+    }
+
+    private var detailBodyStack: some View {
         VStack(spacing: 12) {
             CompactPlayerHeaderView(
                 player: player,
@@ -105,135 +185,66 @@ struct RecordingDetailView: View {
                 }
             }
         }
-        .padding([.horizontal, .top])
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .background(Color(.systemGroupedBackground))
-        .navigationTitle(recording.title)
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItemGroup(placement: .topBarTrailing) {
-                Button {
-                    recording.isStarred.toggle()
-                    try? recording.modelContext?.save()
-                } label: {
-                    Image(systemName: recording.isStarred ? "star.fill" : "star")
-                        .foregroundStyle(recording.isStarred ? Color.yellow : Color.secondary)
-                }
+    }
 
-                Menu {
-                    Button {
-                        renameBuffer = recording.title
-                        showRenameAlert = true
-                    } label: {
-                        Label("重命名", systemImage: "pencil")
-                    }
-
-                    if !cachedSegments.isEmpty {
-                        Button {
-                            generateAITitle()
-                        } label: {
-                            Label("AI 智能起名", systemImage: "sparkles")
-                        }
-                    }
-
-                    Divider()
-
-                    ShareLink(item: cachedExportMarkdown, subject: Text(recording.title)) {
-                        Label("分享全文与摘要", systemImage: "doc.text")
-                    }
-
-                    if let audioURL = recording.audioFileURL, audioExists {
-                        ShareLink(item: audioURL) {
-                            Label("导出原音频", systemImage: "waveform")
-                        }
-                    }
-
-                    if audioExists {
-                        Divider()
-                        Menu {
-                            Button("自动识别（TinyLID）") {
-                                retranscribe(languageCode: "auto")
-                            }
-                            Divider()
-                            ForEach(OfflineModelID.allLanguages) { lang in
-                                Button("\(lang.name)（\(lang.code)）") {
-                                    retranscribe(languageCode: lang.code)
-                                }
-                            }
-                        } label: {
-                            Label("切换语种重新转写", systemImage: "arrow.clockwise")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-            }
-        }
-        .onAppear {
-            if audioExists, recording.isAudioCleaned {
-                recording.isAudioCleaned = false
-            }
-            if recording.previewSnippet.isEmpty, !recording.segments.isEmpty {
-                recording.refreshPreviewSnippet()
-            }
-            player.load(url: audioExists ? recording.audioFileURL : nil, title: recording.title)
-            rebuildCachedData()
-            extractWaveformIfMissing()
-        }
-        .onChange(of: recording.segments.count) { _, _ in
-            rebuildCachedData()
-        }
-        .onChange(of: recording.analyses.count) { _, _ in
-            rebuildExportCache()
-        }
-        .onChange(of: transcriptSearchQuery) { _, newQuery in
-            updateTranscriptMatches(query: newQuery)
-        }
-        .onReceive(player.$activeSegmentID.removeDuplicates()) { newID in
-            activeSegmentID = newID
-        }
-        .onDisappear {
-            analysisTask?.cancel()
-            player.stop()
-        }
-        .alert("编辑逐字稿", isPresented: Binding(
-            get: { editingSegment != nil },
-            set: { if !$0 { editingSegment = nil } }
-        )) {
-            TextField("修正文字", text: $editBuffer)
-            Button("保存") {
-                editingSegment?.text = editBuffer
-                recording.transcriptEdited = true
-                recording.refreshPreviewSnippet()
+    @ToolbarContentBuilder
+    private var detailToolbar: some ToolbarContent {
+        ToolbarItemGroup(placement: .topBarTrailing) {
+            Button {
+                recording.isStarred.toggle()
                 try? recording.modelContext?.save()
-                editingSegment = nil
-                rebuildExportCache()
+            } label: {
+                Image(systemName: recording.isStarred ? "star.fill" : "star")
+                    .foregroundStyle(recording.isStarred ? Color.yellow : Color.secondary)
             }
-            Button("取消", role: .cancel) { editingSegment = nil }
-        }
-        .alert("重命名录音", isPresented: $showRenameAlert) {
-            TextField("输入标题", text: $renameBuffer)
-            Button("保存") {
-                let clean = renameBuffer.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty {
-                    recording.title = clean
-                    try? recording.modelContext?.save()
-                    rebuildExportCache()
+
+            Menu {
+                Button {
+                    renameBuffer = recording.title
+                    showRenameAlert = true
+                } label: {
+                    Label("重命名", systemImage: "pencil")
                 }
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .alert("添加待办事项", isPresented: $showAddTodoAlert) {
-            TextField("输入待办内容", text: $newTodoTitle)
-            Button("添加") {
-                let clean = newTodoTitle.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !clean.isEmpty {
-                    recording.todos.append(ActionItem(title: clean))
-                    try? recording.modelContext?.save()
+
+                if !cachedSegments.isEmpty {
+                    Button {
+                        generateAITitle()
+                    } label: {
+                        Label("AI 智能起名", systemImage: "sparkles")
+                    }
                 }
-                newTodoTitle = ""
+
+                Divider()
+
+                ShareLink(item: cachedExportMarkdown, subject: Text(recording.title)) {
+                    Label("分享全文与摘要", systemImage: "doc.text")
+                }
+
+                if let audioURL = recording.audioFileURL, audioExists {
+                    ShareLink(item: audioURL) {
+                        Label("导出原音频", systemImage: "waveform")
+                    }
+                }
+
+                if audioExists {
+                    Divider()
+                    Menu {
+                        Button("自动识别（TinyLID）") {
+                            retranscribe(languageCode: "auto")
+                        }
+                        Divider()
+                        ForEach(OfflineModelID.allLanguages) { lang in
+                            Button("\(lang.name)（\(lang.code)）") {
+                                retranscribe(languageCode: lang.code)
+                            }
+                        }
+                    } label: {
+                        Label("切换语种重新转写", systemImage: "arrow.clockwise")
+                    }
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
             }
-            Button("取消", role: .cancel) { newTodoTitle = "" }
         }
     }
 

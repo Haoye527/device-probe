@@ -316,32 +316,7 @@ struct SettingsView: View {
     private var aiProfilesSection: some View {
         Section {
             if !aiService.profiles.isEmpty {
-                HStack {
-                    Button {
-                        testAllProfiles()
-                    } label: {
-                        if isBatchTesting {
-                            HStack(spacing: 6) {
-                                ProgressView().controlSize(.small)
-                                Text("正在逐个测试全部接口...")
-                            }
-                        } else {
-                            Label("逐个测试全部接口", systemImage: "bolt.horizontal.circle.fill")
-                        }
-                    }
-                    .disabled(isBatchTesting)
-
-                    Spacer()
-
-                    if let active = aiService.selectedProfile {
-                        Button("测当前") {
-                            testSingleProfile(active)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                        .disabled(testingProfileIDs.contains(active.id))
-                    }
-                }
+                aiProfilesBatchTestRow
             }
 
             if aiService.profiles.isEmpty {
@@ -350,73 +325,7 @@ struct SettingsView: View {
                     .foregroundStyle(.secondary)
             } else {
                 ForEach(aiService.profiles) { profile in
-                    let isSelected = profile.id == aiService.selectedProfile?.id
-                    let isTesting = testingProfileIDs.contains(profile.id)
-                    let rowStatus = profileTestStatuses[profile.id]
-                    let hasKey = !aiService.apiKey(for: profile.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 8) {
-                            Button {
-                                aiService.selectProfile(profile)
-                            } label: {
-                                HStack(spacing: 10) {
-                                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        HStack(spacing: 6) {
-                                            Text(profile.name)
-                                                .font(.subheadline.weight(isSelected ? .semibold : .regular))
-                                                .foregroundStyle(.primary)
-                                            Text(hasKey ? "已存 Key" : "未填 Key")
-                                                .font(.caption2)
-                                                .padding(.horizontal, 5)
-                                                .padding(.vertical, 1)
-                                                .background((hasKey ? Color.green : Color.orange).opacity(0.15), in: Capsule())
-                                                .foregroundStyle(hasKey ? Color.green : Color.orange)
-                                        }
-                                        Text("\(profile.provider.rawValue) · \(profile.model)")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                    }
-                                    Spacer()
-                                }
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                testSingleProfile(profile)
-                            } label: {
-                                if isTesting {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Text("测试")
-                                        .font(.caption.weight(.medium))
-                                }
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.mini)
-                            .disabled(isTesting)
-
-                            Button(role: .destructive) {
-                                aiService.deleteProfile(profile)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption)
-                                    .foregroundStyle(.red)
-                                    .padding(4)
-                            }
-                            .buttonStyle(.borderless)
-                        }
-
-                        if let rowStatus, !rowStatus.isEmpty {
-                            Text(rowStatus)
-                                .font(.caption2)
-                                .foregroundStyle(rowStatus.hasPrefix("✅") ? Color.green : Color.red)
-                                .padding(.leading, 28)
-                        }
-                    }
+                    aiProfileRow(profile)
                 }
                 .onDelete { indexSet in
                     for idx in indexSet {
@@ -435,78 +344,181 @@ struct SettingsView: View {
         }
 
         if let active = aiService.selectedProfile {
-            Section("当前接口参数（\(active.name)）") {
-                TextField("接口名称", text: profileBinding(\.name, for: active))
-                    .focused($focusedField, equals: "profileName")
+            activeAIProfileSection(active)
+        }
+    }
 
-                if active.provider != .gemini {
-                    TextField("Base URL", text: profileBinding(\.baseURL, for: active))
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .focused($focusedField, equals: "baseURL")
+    private var aiProfilesBatchTestRow: some View {
+        HStack {
+            Button {
+                testAllProfiles()
+            } label: {
+                if isBatchTesting {
+                    HStack(spacing: 6) {
+                        ProgressView().controlSize(.small)
+                        Text("正在逐个测试全部接口...")
+                    }
+                } else {
+                    Label("逐个测试全部接口", systemImage: "bolt.horizontal.circle.fill")
                 }
+            }
+            .disabled(isBatchTesting)
 
-                TextField("模型名称", text: profileBinding(\.model, for: active))
+            Spacer()
+
+            if let active = aiService.selectedProfile {
+                Button("测当前") {
+                    testSingleProfile(active)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(testingProfileIDs.contains(active.id))
+            }
+        }
+    }
+
+    private func aiProfileRow(_ profile: AIProfile) -> some View {
+        let isSelected = profile.id == aiService.selectedProfile?.id
+        let isTesting = testingProfileIDs.contains(profile.id)
+        let rowStatus = profileTestStatuses[profile.id]
+        let hasKey = !aiService.apiKey(for: profile.id).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Button {
+                    aiService.selectProfile(profile)
+                } label: {
+                    HStack(spacing: 10) {
+                        Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
+                            .foregroundStyle(isSelected ? Color.accentColor : Color.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 6) {
+                                Text(profile.name)
+                                    .font(.subheadline.weight(isSelected ? .semibold : .regular))
+                                    .foregroundStyle(.primary)
+                                Text(hasKey ? "已存 Key" : "未填 Key")
+                                    .font(.caption2)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background((hasKey ? Color.green : Color.orange).opacity(0.15), in: Capsule())
+                                    .foregroundStyle(hasKey ? Color.green : Color.orange)
+                            }
+                            Text("\(profile.provider.rawValue) · \(profile.model)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    testSingleProfile(profile)
+                } label: {
+                    if isTesting {
+                        ProgressView().controlSize(.small)
+                    } else {
+                        Text("测试")
+                            .font(.caption.weight(.medium))
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .disabled(isTesting)
+
+                Button(role: .destructive) {
+                    aiService.deleteProfile(profile)
+                } label: {
+                    Image(systemName: "trash")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .padding(4)
+                }
+                .buttonStyle(.borderless)
+            }
+
+            if let rowStatus, !rowStatus.isEmpty {
+                Text(rowStatus)
+                    .font(.caption2)
+                    .foregroundStyle(rowStatus.hasPrefix("✅") ? Color.green : Color.red)
+                    .padding(.leading, 28)
+            }
+        }
+    }
+
+    private func activeAIProfileSection(_ active: AIProfile) -> some View {
+        Section("当前接口参数（\(active.name)）") {
+            TextField("接口名称", text: profileBinding(\.name, for: active))
+                .focused($focusedField, equals: "profileName")
+
+            if active.provider != .gemini {
+                TextField("Base URL", text: profileBinding(\.baseURL, for: active))
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                    .focused($focusedField, equals: "modelName")
+                    .keyboardType(.URL)
+                    .focused($focusedField, equals: "baseURL")
+            }
 
-                HStack {
-                    Group {
-                        if showAPIKeyPlain {
-                            TextField("输入 API Key", text: $apiKeyInput)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                        } else {
-                            SecureField("输入 API Key（自动保存）", text: $apiKeyInput)
-                        }
-                    }
-                    .focused($focusedField, equals: "apiKey")
-                    .onChange(of: apiKeyInput) { _, val in
-                        aiService.setAPIKey(val, for: active.id)
-                    }
+            TextField("模型名称", text: profileBinding(\.model, for: active))
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .focused($focusedField, equals: "modelName")
 
-                    Button {
-                        showAPIKeyPlain.toggle()
-                    } label: {
-                        Image(systemName: showAPIKeyPlain ? "eye.slash" : "eye")
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
-                }
-
-                HStack {
-                    Button("测试接口连通性") {
-                        aiService.setAPIKey(apiKeyInput, for: active.id)
-                        testStatus = "正在测试..."
-                        Task {
-                            do {
-                                try await aiService.testProfile(active)
-                                testStatus = "✅ 连接成功"
-                                profileTestStatuses[active.id] = "✅ 连接成功"
-                            } catch {
-                                testStatus = "❌ \(error.localizedDescription)"
-                                profileTestStatuses[active.id] = "❌ \(error.localizedDescription)"
-                            }
-                        }
-                    }
-                    Spacer()
-                    if !apiKeyInput.isEmpty {
-                        Button("清空 Key", role: .destructive) {
-                            apiKeyInput = ""
-                            aiService.setAPIKey("", for: active.id)
-                            profileTestStatuses.removeValue(forKey: active.id)
-                        }
-                        .font(.caption)
+            HStack {
+                Group {
+                    if showAPIKeyPlain {
+                        TextField("输入 API Key", text: $apiKeyInput)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                    } else {
+                        SecureField("输入 API Key（自动保存）", text: $apiKeyInput)
                     }
                 }
+                .focused($focusedField, equals: "apiKey")
+                .onChange(of: apiKeyInput) { _, val in
+                    aiService.setAPIKey(val, for: active.id)
+                }
 
-                if !testStatus.isEmpty {
-                    Text(testStatus)
-                        .font(.caption)
+                Button {
+                    showAPIKeyPlain.toggle()
+                } label: {
+                    Image(systemName: showAPIKeyPlain ? "eye.slash" : "eye")
                         .foregroundStyle(.secondary)
                 }
+                .buttonStyle(.plain)
+            }
+
+            HStack {
+                Button("测试接口连通性") {
+                    aiService.setAPIKey(apiKeyInput, for: active.id)
+                    testStatus = "正在测试..."
+                    Task {
+                        do {
+                            try await aiService.testProfile(active)
+                            testStatus = "✅ 连接成功"
+                            profileTestStatuses[active.id] = "✅ 连接成功"
+                        } catch {
+                            testStatus = "❌ \(error.localizedDescription)"
+                            profileTestStatuses[active.id] = "❌ \(error.localizedDescription)"
+                        }
+                    }
+                }
+                Spacer()
+                if !apiKeyInput.isEmpty {
+                    Button("清空 Key", role: .destructive) {
+                        apiKeyInput = ""
+                        aiService.setAPIKey("", for: active.id)
+                        profileTestStatuses.removeValue(forKey: active.id)
+                    }
+                    .font(.caption)
+                }
+            }
+
+            if !testStatus.isEmpty {
+                Text(testStatus)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }

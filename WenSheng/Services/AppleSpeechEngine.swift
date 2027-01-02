@@ -118,7 +118,7 @@ final class AppleSpeechEngine {
                 if let dst = buffer.floatChannelData?[0] {
                     samples[pos..<(pos + count)].withUnsafeBufferPointer { src in
                         if let base = src.baseAddress {
-                            dst.update(from: base, count: count)
+                            dst.initialize(from: base, count: count)
                         }
                     }
                 }

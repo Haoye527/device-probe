@@ -40,6 +40,7 @@ final class TranscriptionQueueManager: ObservableObject {
 
     private var waitingQueue: [RecordingItem] = []
     private var isRunningTask = false
+    private var currentBgTaskID: UIBackgroundTaskIdentifier = .invalid
 
     var isBusy: Bool { activeTitle != nil || pendingItem != nil }
 
@@ -165,21 +166,11 @@ final class TranscriptionQueueManager: ObservableObject {
         activeTitle = item.title
         progress = 0.15
 
-        // 申请 iOS 后台任务保活窗口，减少锁屏或切后台时千问任务/本地转写被系统提前挂起
-        var bgTaskID: UIBackgroundTaskIdentifier = .invalid
-        bgTaskID = UIApplication.shared.beginBackgroundTask(withName: "WenShengTranscription") {
-            if bgTaskID != .invalid {
-                UIApplication.shared.endBackgroundTask(bgTaskID)
-                bgTaskID = .invalid
-            }
-        }
+        beginBackgroundKeepAlive()
 
         Task {
             defer {
-                if bgTaskID != .invalid {
-                    UIApplication.shared.endBackgroundTask(bgTaskID)
-                    bgTaskID = .invalid
-                }
+                endBackgroundKeepAlive()
             }
 
             guard let url = item.audioFileURL else {
@@ -282,6 +273,23 @@ final class TranscriptionQueueManager: ObservableObject {
             }
             try? item.modelContext?.save()
             finishCurrentItem(item, modelManager: modelManager)
+        }
+    }
+
+    private func beginBackgroundKeepAlive() {
+        endBackgroundKeepAlive()
+        currentBgTaskID = UIApplication.shared.beginBackgroundTask(withName: "WenShengTranscription") { [weak self] in
+            let manager = self
+            Task { @MainActor in
+                manager?.endBackgroundKeepAlive()
+            }
+        }
+    }
+
+    private func endBackgroundKeepAlive() {
+        if currentBgTaskID != .invalid {
+            UIApplication.shared.endBackgroundTask(currentBgTaskID)
+            currentBgTaskID = .invalid
         }
     }
 

@@ -158,8 +158,9 @@ final class TinyASRBridge {
                                   userInfo: [NSLocalizedDescriptionKey: "音频解码为空，无法转写"])
                 }
                 Self.enhanceSpeechPCM(&lidSamples, maxGain: 4.0)
+                let preparedSamples = lidSamples
                 let found = await Task.detached(priority: .userInitiated) {
-                    Self.detectLanguage(samples: lidSamples, candidates: candidates, modelDirectory: modelDirectory)
+                    Self.detectLanguage(samples: preparedSamples, candidates: candidates, modelDirectory: modelDirectory)
                 }.value
                 if let found, found == "zh-Hant", downloadedPacks.contains(where: { $0.rawValue == "zh" }) {
                     // 默认优先简体中文（除非用户手动指定繁体）
@@ -710,14 +711,16 @@ final class ModelDownloadManager: ObservableObject {
             let gzFileURL = try await Self.downloadToTempFile(
                 from: url,
                 onTaskCreated: { [weak self] task in
+                    let manager = self
                     Task { @MainActor in
-                        self?.activeTasks[model] = task
+                        manager?.activeTasks[model] = task
                     }
                 },
                 onProgress: { [weak self] fraction in
+                    let manager = self
                     Task { @MainActor in
-                        if self?.downloadingProgress[model] != nil {
-                            self?.downloadingProgress[model] = fraction * 0.9
+                        if manager?.downloadingProgress[model] != nil {
+                            manager?.downloadingProgress[model] = fraction * 0.9
                         }
                     }
                 }

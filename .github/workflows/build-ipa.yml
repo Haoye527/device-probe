@@ -39,7 +39,7 @@ jobs:
           EXTRA_ARGS=()
           if [ -f "Vendor/TinyASR/lib/libtinyasr.a" ]; then
             echo "Linking libtinyasr.a (real TinyASR C API)"
-            EXTRA_ARGS+=("OTHER_LDFLAGS=-ltinyasr -lc++" "OTHER_SWIFT_FLAGS=-DTINYASR_LINKED")
+            EXTRA_ARGS+=("OTHER_LDFLAGS=\$(inherited) -ltinyasr -lc++" "OTHER_SWIFT_FLAGS=\$(inherited) -DTINYASR_LINKED")
           else
             echo "libtinyasr.a not found, building with Swift fallback engine"
           fi
