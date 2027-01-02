@@ -90,18 +90,30 @@ final class LiveTranscriptionService: ObservableObject {
         core.finish(onEvent: makeEventRelay(), completion: nil)
     }
 
-    /// 等待流式会话彻底刷完并释放 C 模型内存后，再返回最终识别语种，避免与离线转写双模型并发占满内存。
-    func finishAndWait() async -> String? {
+    /// 等待流式会话彻底刷完并释放 C 模型内存后，返回最终识别语种与已转写好的分段，
+    /// 避免 TinyASR 引擎在录完音后又对整段音频重新从头转写一次。
+    func finishAndWait() async -> (detectedLanguage: String?, segments: [LiveSegment]) {
         let relay = makeEventRelay()
         let core = self.core
         let service = self
         return await withCheckedContinuation { continuation in
-            core.finish(onEvent: relay, completion: { detected in
+            core.finish(onEvent: relay, completion: { detected, committed in
                 Task { @MainActor in
                     if let detected {
                         service.detectedLanguage = detected
                     }
-                    continuation.resume(returning: service.detectedLanguage ?? detected)
+                    let partialTail = service.partialSegment.map { [$0] } ?? []
+                    let merged: [LiveSegment]
+                    if !committed.isEmpty {
+                        merged = committed
+                    } else if !service.segments.isEmpty {
+                        merged = service.segments
+                    } else {
+                        merged = partialTail
+                    }
+                    service.segments = merged
+                    service.partialSegment = nil
+                    continuation.resume(returning: (service.detectedLanguage ?? detected, merged))
                 }
             })
         }
@@ -215,11 +227,12 @@ private final class LiveCore: @unchecked Sendable {
         }
     }
 
-    func finish(onEvent: @escaping @Sendable (Event) -> Void, completion: (@Sendable (String?) -> Void)?) {
+    func finish(onEvent: @escaping @Sendable (Event) -> Void, completion: (@Sendable (String?, [LiveSegment]) -> Void)?) {
         queue.async {
             self.onEvent = onEvent
             self.finished = true
             var detected: String?
+            var committedSnapshot: [LiveSegment] = []
             #if TINYASR_LINKED
             if self.autoContext != nil {
                 detected = self.resolveAutoLocked()
@@ -233,9 +246,13 @@ private final class LiveCore: @unchecked Sendable {
                     self.emitLocked(String(cString: raw))
                 }
             }
+            let tailSegs = self.activeTokens.isEmpty ? [] : TinyASRBridge.groupWords(self.activeTokens).map {
+                LiveSegment(startTime: $0.start, endTime: $0.end, text: $0.text)
+            }
+            committedSnapshot = self.finalizedSegments + tailSegs
             self.teardownLocked()
             #endif
-            completion?(detected)
+            completion?(detected, committedSnapshot)
         }
     }
 

@@ -162,7 +162,9 @@ struct RecordingSessionView: View {
                                 .frame(width: 70, height: 70)
                                 .background(.red.gradient, in: Circle())
                                 .foregroundStyle(.white)
-                            Text(isFinishing ? "收尾中..." : "结束并转写")
+                            Text(isFinishing
+                                 ? "收尾中..."
+                                 : (queueManager.engineType == .tinyASR && !live.segments.isEmpty ? "完成保存" : "结束并转写"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -273,20 +275,36 @@ struct RecordingSessionView: View {
             return
         }
         Task {
-            let detected = await live.finishAndWait()
+            let liveResult = await live.finishAndWait()
             let formatter = DateFormatter()
             formatter.dateFormat = "MM月dd日 HH:mm 录音"
             let item = RecordingItem(
                 title: formatter.string(from: Date()),
                 duration: result.duration,
                 audioFileName: result.fileName,
-                languageCode: selectedLang == "auto" ? (detected ?? "auto") : selectedLang
+                languageCode: selectedLang == "auto" ? (liveResult.detectedLanguage ?? "auto") : selectedLang
             )
             item.waveformSamples = result.waveform
             item.bookmarks = result.bookmarks.map { BookmarkMarker(timestamp: $0) }
-            modelContext.insert(item)
-            try? modelContext.save()
-            queueManager.enqueue(item: item, modelManager: modelManager)
+
+            // 若当前使用 TinyASR 且录音期间已实时产出逐字稿，直接复用结果并跳过重新转写；
+            // 仅当未产生实时文本（如缺模型/失败）或使用云端千问 / Apple 精转时才进入转写队列。
+            if queueManager.engineType == .tinyASR, !liveResult.segments.isEmpty {
+                item.segments = liveResult.segments.map {
+                    TranscriptSegment(startTime: $0.startTime, endTime: $0.endTime, text: $0.text)
+                }
+                item.refreshPreviewSnippet()
+                modelContext.insert(item)
+                try? modelContext.save()
+                queueManager.finalizeLiveTranscript(item: item)
+            } else {
+                if !liveResult.segments.isEmpty {
+                    item.previewSnippet = liveResult.segments.first?.text ?? ""
+                }
+                modelContext.insert(item)
+                try? modelContext.save()
+                queueManager.enqueue(item: item, modelManager: modelManager)
+            }
             dismiss()
         }
     }

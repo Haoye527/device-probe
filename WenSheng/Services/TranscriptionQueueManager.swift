@@ -96,6 +96,28 @@ final class TranscriptionQueueManager: ObservableObject {
         processNextIfNeeded(modelManager: modelManager)
     }
 
+    /// 录音过程中已由 TinyASR 实时转写完成时调用：跳过重头离线识别，只做可选的 AI 同音纠错与 .caf -> .m4a 无感压缩。
+    func finalizeLiveTranscript(item: RecordingItem) {
+        let shouldAICorrect = autoAICorrect && aiService != nil && !item.segments.isEmpty
+        let needsCompression = item.audioFileURL?.pathExtension.lowercased() == "caf"
+        guard shouldAICorrect || needsCompression else { return }
+
+        let ai = aiService
+        let audioURL = item.audioFileURL
+        Task {
+            if shouldAICorrect, let ai {
+                _ = try? await ai.correctTranscriptSegments(item.segments)
+                item.refreshPreviewSnippet()
+                try? item.modelContext?.save()
+            }
+            if needsCompression, let url = audioURL,
+               let m4aURL = await AudioRecorderService.compressCAFToM4A(at: url) {
+                item.audioFileName = m4aURL.lastPathComponent
+                try? item.modelContext?.save()
+            }
+        }
+    }
+
     func importAudioURL(
         _ url: URL,
         recorder: AudioRecorderService,
