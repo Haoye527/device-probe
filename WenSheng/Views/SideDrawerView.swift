@@ -16,10 +16,10 @@ struct SideDrawerView: View {
     let activeRecordings: [RecordingItem]
     let deletedCount: Int
     let onClose: () -> Void
-    let onImportAudio: () -> Void
     let onOpenTrash: () -> Void
     let onJumpToDateHour: (Date, Int?) -> Void
 
+    @AppStorage("app_color_scheme") private var colorSchemeRaw = AppColorSchemeMode.system.rawValue
     @AppStorage("user_profile_name") private var profileName = "闻声用户"
     @AppStorage("user_profile_subtitle") private var profileSubtitle = "本地离线语音记忆库"
     @AppStorage("user_profile_avatar_icon") private var avatarIcon = "person.fill"
@@ -57,7 +57,7 @@ struct SideDrawerView: View {
                             onJumpToDateHour: onJumpToDateHour
                         )
 
-                        quickActionsCard
+                        appearanceCard
                         voiceToTextCard
                         aiAnalysisCard
                         backupCard
@@ -84,6 +84,7 @@ struct SideDrawerView: View {
                     avatarIcon: $avatarIcon,
                     avatarFileName: $avatarFileName
                 )
+                .preferredColorScheme(AppColorSchemeMode.from(colorSchemeRaw).colorScheme)
             }
             .sheet(isPresented: $showAddProfileSheet) {
                 AddAIProfileSheet { name, provider, baseURL, model, key in
@@ -95,6 +96,7 @@ struct SideDrawerView: View {
                         apiKey: key
                     )
                 }
+                .preferredColorScheme(AppColorSchemeMode.from(colorSchemeRaw).colorScheme)
             }
         }
     }
@@ -165,59 +167,32 @@ struct SideDrawerView: View {
         }
     }
 
-    // MARK: - 1. 常用功能（导入音频 / 最近删除）
+    // MARK: - 1. 外观主题（跟随系统 / 浅色 / 深色）
 
-    private var quickActionsCard: some View {
-        cardContainer {
-            Button {
-                onClose()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    onImportAudio()
-                }
-            } label: {
-                rowContent(
-                    icon: "square.and.arrow.down",
-                    iconColor: AppTheme.accent,
-                    title: "导入音频",
-                    trailingText: nil
-                )
-            }
-            .buttonStyle(.plain)
-
-            Divider().padding(.leading, 50)
-
-            Button {
-                onClose()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                    onOpenTrash()
-                }
-            } label: {
+    private var appearanceCard: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            sectionHeader("外观主题")
+            cardContainer {
                 HStack(spacing: 12) {
-                    Image(systemName: "trash")
+                    Image(systemName: AppColorSchemeMode.from(colorSchemeRaw) == .dark ? "moon.fill" : "sun.max.fill")
                         .font(.body)
-                        .foregroundStyle(deletedCount > 0 ? AppTheme.danger : Color.secondary)
+                        .foregroundStyle(AppTheme.accent)
                         .frame(width: 24)
-                    Text("最近删除")
+                    Text("显示模式")
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
-                    Spacer()
-                    if deletedCount > 0 {
-                        Text("\(deletedCount)")
-                            .font(.caption.monospacedDigit().weight(.semibold))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 2)
-                            .background(AppTheme.danger.opacity(0.12), in: Capsule())
-                            .foregroundStyle(AppTheme.danger)
+                    Spacer(minLength: 8)
+                    Picker("显示模式", selection: $colorSchemeRaw) {
+                        ForEach(AppColorSchemeMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode.rawValue)
+                        }
                     }
-                    Image(systemName: "chevron.right")
-                        .font(.caption2)
-                        .foregroundStyle(.tertiary)
+                    .pickerStyle(.segmented)
+                    .frame(maxWidth: 196)
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 13)
-                .contentShape(Rectangle())
+                .padding(.vertical, 10)
             }
-            .buttonStyle(.plain)
         }
     }
 
@@ -451,6 +426,41 @@ struct SideDrawerView: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 10)
                 }
+
+                Divider().padding(.leading, 50)
+
+                Button {
+                    onClose()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
+                        onOpenTrash()
+                    }
+                } label: {
+                    HStack(spacing: 12) {
+                        Image(systemName: "trash")
+                            .font(.body)
+                            .foregroundStyle(deletedCount > 0 ? AppTheme.danger : Color.secondary)
+                            .frame(width: 24)
+                        Text("最近删除")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.primary)
+                        Spacer()
+                        if deletedCount > 0 {
+                            Text("\(deletedCount)")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(AppTheme.danger.opacity(0.12), in: Capsule())
+                                .foregroundStyle(AppTheme.danger)
+                        }
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 13)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
             }
         }
     }

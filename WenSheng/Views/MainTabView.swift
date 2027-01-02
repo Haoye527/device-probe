@@ -14,7 +14,6 @@ struct MainTabView: View {
 
     @State private var selectedTab = 0
     @State private var showDrawer = false
-    @State private var showDrawerImporter = false
     @State private var showTrashSheet = false
     @State private var timelineJumpFilter: TimelineDateFilter?
     @State private var externalImportError: String?
@@ -127,9 +126,6 @@ struct MainTabView: View {
                             showDrawer = false
                         }
                     },
-                    onImportAudio: {
-                        showDrawerImporter = true
-                    },
                     onOpenTrash: {
                         showTrashSheet = true
                     },
@@ -177,31 +173,6 @@ struct MainTabView: View {
                         forceTodayIncremental: true
                     )
                 }
-            }
-        }
-        .fileImporter(
-            isPresented: $showDrawerImporter,
-            allowedContentTypes: [.audio, .mpeg4Audio, .mp3, .wav, .aiff, .movie],
-            allowsMultipleSelection: false
-        ) { result in
-            switch result {
-            case .success(let urls):
-                guard let url = urls.first else { return }
-                selectedTab = 1
-                Task {
-                    do {
-                        try await queueManager.importAudioURL(
-                            url,
-                            recorder: recorder,
-                            modelManager: modelManager,
-                            modelContext: modelContext
-                        )
-                    } catch {
-                        externalImportError = error.localizedDescription
-                    }
-                }
-            case .failure(let error):
-                externalImportError = error.localizedDescription
             }
         }
         .sheet(isPresented: $showTrashSheet) {

@@ -264,19 +264,11 @@ struct RecordingDetailView: View {
             Button {
                 dismiss()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "chevron.left")
-                        .font(.subheadline.weight(.bold))
-                    Text("返回")
-                        .font(.subheadline.weight(.semibold))
-                }
-                .foregroundStyle(.primary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(AppTheme.cardSurface, in: Capsule())
-                .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+                Image(systemName: "chevron.left")
+                    .font(.body.weight(.semibold))
+                    .foregroundStyle(.primary)
             }
-            .buttonStyle(.plain)
+            .accessibilityLabel("返回")
         }
 
         ToolbarItemGroup(placement: .topBarTrailing) {
@@ -284,18 +276,10 @@ struct RecordingDetailView: View {
                 recording.isStarred.toggle()
                 try? recording.modelContext?.save()
             } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: recording.isStarred ? "star.fill" : "star")
-                    Text(recording.isStarred ? "已星" : "标星")
-                }
-                .font(.caption.weight(.medium))
-                .foregroundStyle(recording.isStarred ? AppTheme.accent : Color.primary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(AppTheme.cardSurface, in: Capsule())
-                .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
+                Image(systemName: recording.isStarred ? "star.fill" : "star")
+                    .foregroundStyle(recording.isStarred ? AppTheme.accent : Color.primary)
             }
-            .buttonStyle(.plain)
+            .accessibilityLabel(recording.isStarred ? "取消标星" : "标星")
 
             Menu {
                 Button {
@@ -375,12 +359,8 @@ struct RecordingDetailView: View {
                     Image(systemName: "ellipsis.circle")
                     Text("更多")
                 }
-                .font(.caption.weight(.medium))
+                .font(.subheadline.weight(.medium))
                 .foregroundStyle(.primary)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 5)
-                .background(AppTheme.cardSurface, in: Capsule())
-                .overlay(Capsule().stroke(AppTheme.borderSubtle, lineWidth: 0.8))
             }
         }
     }
@@ -780,7 +760,7 @@ struct RecordingDetailView: View {
                 if let aiError {
                     Text(aiError)
                         .font(.caption)
-                        .foregroundStyle(.red)
+                        .foregroundStyle(AppTheme.danger)
                     if !aiService.hasAPIKeyForSelectedProfile,
                        let fallback = aiService.firstConfiguredProfile {
                         Button("切换为已存 Key 的「\(fallback.name)」并生成") {
@@ -801,7 +781,7 @@ struct RecordingDetailView: View {
                     if let aiError {
                         Text(aiError)
                             .font(.caption)
-                            .foregroundStyle(.red)
+                            .foregroundStyle(AppTheme.danger)
                         if !aiService.hasAPIKeyForSelectedProfile,
                            let fallback = aiService.firstConfiguredProfile {
                             Button("切换为已存 Key 的「\(fallback.name)」并生成") {
@@ -1074,7 +1054,7 @@ private struct CompactPlayerHeaderView: View {
                     } label: {
                         Image(systemName: player.isPlaying ? "pause.circle.fill" : "play.circle.fill")
                             .font(.system(size: 34))
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(AppTheme.accent)
                     }
 
                     VStack(alignment: .leading, spacing: 2) {
@@ -1096,7 +1076,7 @@ private struct CompactPlayerHeaderView: View {
                         if let loadError = player.loadError {
                             Text(loadError)
                                 .font(.caption2)
-                                .foregroundStyle(.red)
+                                .foregroundStyle(AppTheme.danger)
                         } else if preferClockTime {
                             Text("已播 \(formatTime(displayTime)) / \(formatTime(effectiveDuration))")
                                 .font(.caption2.monospacedDigit())
@@ -1136,10 +1116,10 @@ private struct CompactPlayerHeaderView: View {
                             .padding(.horizontal, 9)
                             .padding(.vertical, 6)
                             .background(
-                                (player.skipSilence ? Color.accentColor : Color.secondary).opacity(0.14),
+                                (player.skipSilence ? AppTheme.accent : Color.secondary).opacity(0.14),
                                 in: Capsule()
                             )
-                            .foregroundStyle(player.skipSilence ? Color.accentColor : Color.secondary)
+                            .foregroundStyle(player.skipSilence ? AppTheme.accent : Color.secondary)
                     }
                     .buttonStyle(.plain)
                 } else {

@@ -293,6 +293,8 @@ struct QwenASRSettingsView: View {
                             SecureField("DashScope API Key", text: $apiKey)
                         }
                     }
+                    .foregroundStyle(.primary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .onChange(of: apiKey) { _, val in
                         QwenASREngine.saveAPIKey(val)
                         onCredentialsChanged()
@@ -425,6 +427,9 @@ struct QwenASRSettingsView: View {
         }
         .navigationTitle("千问 API 与高并发")
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            apiKey = QwenASREngine.readAPIKey()
+        }
         .sheet(isPresented: $showBatchImport) {
             NavigationStack {
                 Form {

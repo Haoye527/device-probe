@@ -11,6 +11,7 @@ struct WenShengApp: App {
 
     private let sharedModelContainer: ModelContainer
     private let containerErrorMessage: String?
+    @AppStorage("app_color_scheme") private var colorSchemeRaw = AppColorSchemeMode.system.rawValue
     @State private var showContainerWarning = false
 
     init() {
@@ -47,6 +48,7 @@ struct WenShengApp: App {
                 .environmentObject(queueManager)
                 .environmentObject(aiService)
                 .environmentObject(backupService)
+                .preferredColorScheme(AppColorSchemeMode.from(colorSchemeRaw).colorScheme)
                 .onAppear {
                     if containerErrorMessage != nil {
                         showContainerWarning = true

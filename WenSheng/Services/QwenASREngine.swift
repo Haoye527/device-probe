@@ -682,6 +682,18 @@ final class QwenASREngine: @unchecked Sendable {
             }
             return (extracted.trimmingCharacters(in: .whitespacesAndNewlines), detected)
         }
+
+        // qwen-audio-3.1-asr-flash 对静音/无人声切片（含 0.25s 连通性测试音频）在鉴权与参数均合法后会返回
+        // HTTP 400 [CLIENT_ERROR]: ASR_RESPONSE_HAVE_NO_WORDS；视作无语音空片段而非致命错误。
+        if status == 400 {
+            let errCode = (json?["code"] as? String) ?? ""
+            let errMsg = (json?["message"] as? String) ?? (String(data: data, encoding: .utf8) ?? "")
+            if errCode.localizedCaseInsensitiveContains("ASR_RESPONSE_HAVE_NO_WORDS")
+                || errMsg.localizedCaseInsensitiveContains("ASR_RESPONSE_HAVE_NO_WORDS") {
+                return ("", nil)
+            }
+        }
+
         throw Self.dashScopeError(status: status, data: data, json: json, retryAfter: retryAfter)
     }
 
