@@ -178,15 +178,15 @@ struct RecordingDetailView: View {
             if selectedSection == 0 {
                 ScrollView {
                     aiSummarySection
-                        .padding(.bottom, 84)
+                        .padding(.bottom, 96)
                 }
             } else if selectedSection == 1 {
                 transcriptWithLeftProgressBar
-                    .padding(.bottom, 76)
+                    .padding(.bottom, 88)
             } else {
                 ScrollView {
                     todoSection
-                        .padding(.bottom, 84)
+                        .padding(.bottom, 96)
                 }
             }
         }
@@ -375,7 +375,7 @@ struct RecordingDetailView: View {
                     }
                 }
             )
-            .frame(width: 62)
+            .frame(width: 92)
             .frame(maxHeight: .infinity)
 
             ScrollViewReader { scrollProxy in
@@ -442,7 +442,9 @@ struct RecordingDetailView: View {
                 Text("\(recording.languageCode == "auto" ? "自动识别" : OfflineModelID.languageName(forCode: recording.languageCode)) · \(cachedSegments.count) 段")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Spacer()
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
+                Spacer(minLength: 4)
                 Button {
                     withAnimation(.easeInOut(duration: 0.15)) {
                         showTranscriptSearch.toggle()
@@ -463,11 +465,14 @@ struct RecordingDetailView: View {
                         HStack(spacing: 4) {
                             ProgressView().controlSize(.mini)
                             Text("纠错中...")
+                                .lineLimit(1)
                         }
                     } else {
                         Label("AI 同音纠错", systemImage: "wand.and.stars")
+                            .lineLimit(1)
                     }
                 }
+                .fixedSize(horizontal: true, vertical: false)
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
                 .disabled(isCorrectingTranscript)
@@ -961,24 +966,26 @@ private struct LeftVerticalProgressRailView: View {
         let displayTime = scrubPreviewTime ?? player.currentTime
         let progress = min(max(displayTime / total, 0), 1)
 
-        return VStack(spacing: 4) {
-            // 缩放按钮组：放大 / 当前倍率 / 缩小
-            HStack(spacing: 2) {
+        return VStack(spacing: 5) {
+            // 缩放按钮组：放大 / 当前倍率 / 缩小（加大触控热区）
+            HStack(spacing: 3) {
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         zoomScale = max(1.0, zoomScale / 1.8)
                     }
                 } label: {
                     Image(systemName: "minus")
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(width: 20, height: 18)
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 26, height: 24)
+                        .background(Color.accentColor.opacity(zoomScale <= 1.01 ? 0.05 : 0.12), in: Circle())
                 }
                 .disabled(zoomScale <= 1.01)
 
                 Text(zoomScale < 1.05 ? "全览" : "\(Int(round(zoomScale)))x")
-                    .font(.system(size: 9, weight: .semibold, design: .rounded).monospacedDigit())
+                    .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
                     .foregroundStyle(.secondary)
-                    .frame(minWidth: 18)
+                    .frame(minWidth: 22)
+                    .lineLimit(1)
 
                 Button {
                     withAnimation(.easeInOut(duration: 0.2)) {
@@ -986,8 +993,9 @@ private struct LeftVerticalProgressRailView: View {
                     }
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 10, weight: .bold))
-                        .frame(width: 20, height: 18)
+                        .font(.system(size: 11, weight: .bold))
+                        .frame(width: 26, height: 24)
+                        .background(Color.accentColor.opacity(zoomScale >= maxZoom - 0.1 ? 0.05 : 0.12), in: Circle())
                 }
                 .disabled(zoomScale >= maxZoom - 0.1)
             }
@@ -997,6 +1005,7 @@ private struct LeftVerticalProgressRailView: View {
             Text(formatTime(displayTime))
                 .font(.system(size: 10, weight: .semibold, design: .rounded).monospacedDigit())
                 .foregroundStyle(Color.accentColor)
+                .lineLimit(1)
 
             GeometryReader { outerGeo in
                 let viewportH = max(outerGeo.size.height, 80)
@@ -1138,21 +1147,48 @@ private struct LeftVerticalProgressRailView: View {
         phase: Double
     ) {
         let playY: CGFloat = CGFloat(progress) * size.height
-        let centerX: CGFloat = size.width * 0.5
-        let maxBarWidth: CGFloat = max(size.width - 14, 14)
+        let rulerWidth: CGFloat = 38
+        let waveLeft: CGFloat = rulerWidth + 2
+        let waveWidth: CGFloat = max(size.width - waveLeft - 6, 22)
+        let centerX: CGFloat = waveLeft + waveWidth * 0.5
+        let maxBarWidth: CGFloat = waveWidth
 
         // 右侧文字当前可视区域在左侧时间轴上的对齐高亮带
         if let span = visibleTimeSpan {
             let topY: CGFloat = max(0, CGFloat(span.lowerBound / total) * size.height)
             let botY: CGFloat = min(size.height, CGFloat(span.upperBound / total) * size.height)
-            let bandH: CGFloat = max(6, botY - topY)
+            let bandH: CGFloat = max(8, botY - topY)
             let bandRect = CGRect(x: 2, y: topY, width: size.width - 4, height: bandH)
             context.fill(Path(roundedRect: bandRect, cornerRadius: 4), with: .color(Color.accentColor.opacity(0.09)))
         }
 
-        // 竖向对称离散声波条（每 4.5pt 一条）
+        // 中间时间刻度尺（随缩放自动加密）
+        let tickIntervals: Int = {
+            if size.height < 220 { return 2 }
+            for candidate in [32, 16, 8, 4] {
+                if size.height / CGFloat(candidate) >= 72 {
+                    return candidate
+                }
+            }
+            return 4
+        }()
+
+        for k in 1..<tickIntervals {
+            let ratio: Double = Double(k) / Double(tickIntervals)
+            let tickY: CGFloat = CGFloat(ratio) * size.height
+            let tickTime: TimeInterval = ratio * total
+            let hairline = CGRect(x: rulerWidth - 4, y: tickY, width: size.width - rulerWidth + 2, height: 0.6)
+            context.fill(Path(hairline), with: .color(Color.secondary.opacity(0.22)))
+
+            let label = Text(formatTime(tickTime))
+                .font(.system(size: 8.5, weight: .medium, design: .rounded).monospacedDigit())
+                .foregroundColor(Color.secondary.opacity(0.85))
+            context.draw(label, at: CGPoint(x: 2, y: tickY), anchor: .leading)
+        }
+
+        // 竖向对称离散声波条（更宽更清晰，每 4.5pt 一条）
         let pitch: CGFloat = 4.5
-        let barThickness: CGFloat = 2.4
+        let barThickness: CGFloat = 2.8
         let count: Int = max(Int(size.height / pitch), 1)
 
         for i in 0..<count {
@@ -1174,7 +1210,7 @@ private struct LeftVerticalProgressRailView: View {
                 amp = min(1.0, amp * Float(ripple))
             }
 
-            let barW: CGFloat = max(3.0, CGFloat(amp) * maxBarWidth)
+            let barW: CGFloat = max(3.5, CGFloat(amp) * maxBarWidth)
             let rect = CGRect(
                 x: centerX - barW * 0.5,
                 y: y - barThickness * 0.5,
@@ -1194,14 +1230,14 @@ private struct LeftVerticalProgressRailView: View {
         // 重点标记橙点
         for ts in bookmarkTimestamps {
             let markerY: CGFloat = min(max(CGFloat(ts / total) * size.height, 4), size.height - 4)
-            let dotRect = CGRect(x: size.width - 9, y: markerY - 3, width: 6, height: 6)
+            let dotRect = CGRect(x: size.width - 7, y: markerY - 3, width: 6, height: 6)
             context.fill(Path(ellipseIn: dotRect), with: .color(Color.orange))
         }
 
         // 推进中的播放指针线与高亮点
         if audioExists {
             let clampedY: CGFloat = min(max(playY, 2), size.height - 2)
-            let lineRect = CGRect(x: 3, y: clampedY - 1, width: size.width - 6, height: 2)
+            let lineRect = CGRect(x: waveLeft - 2, y: clampedY - 1, width: size.width - waveLeft, height: 2)
             context.fill(Path(roundedRect: lineRect, cornerRadius: 1), with: .color(Color.accentColor))
 
             let outerDot = CGRect(x: centerX - 5, y: clampedY - 5, width: 10, height: 10)

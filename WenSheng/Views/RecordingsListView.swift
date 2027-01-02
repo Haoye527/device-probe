@@ -72,6 +72,12 @@ struct RecordingsListView: View {
                 ForEach(filteredRecordings) { item in
                     recordingRow(for: item)
                 }
+
+                // 底部留白，避免最后几条记录被「开始录音」悬浮按钮与底部导航栏遮挡
+                Color.clear
+                    .frame(height: queueManager.isBusy ? 148 : 96)
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
             }
         }
         .listStyle(.insetGrouped)

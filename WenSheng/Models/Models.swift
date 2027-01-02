@@ -398,7 +398,11 @@ final class ActionItem {
 
 func formatTime(_ seconds: TimeInterval) -> String {
     let total = max(Int(seconds), 0)
-    let mins = total / 60
+    let hours = total / 3600
+    let mins = (total % 3600) / 60
     let secs = total % 60
+    if hours > 0 {
+        return String(format: "%d:%02d:%02d", hours, mins, secs)
+    }
     return String(format: "%02d:%02d", mins, secs)
 }

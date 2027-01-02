@@ -61,12 +61,12 @@ struct SettingsView: View {
                 modelsSection
                 aiProfilesSection
 
-                // 底部留白避免悬浮 TabBar 遮挡最后一行操作
+                // 底部留白，避免设置底部卡片与输入框被悬浮 TabBar / 后台转写条遮挡
                 Section {
-                    EmptyView()
+                    Color.clear
+                        .frame(height: queueManager.isBusy ? 148 : 96)
+                        .listRowBackground(Color.clear)
                 }
-                .listRowBackground(Color.clear)
-                .frame(height: 36)
             }
             .scrollDismissesKeyboard(.interactively)
             .toolbar {

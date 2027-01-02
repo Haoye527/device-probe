@@ -11,6 +11,7 @@ struct RecordingSessionView: View {
     @AppStorage("default_asr_language") private var selectedLang = "zh-Hans"
     @State private var errorMessage: String?
     @State private var isFinishing = false
+    @State private var showCancelConfirm = false
     @StateObject private var live = LiveTranscriptionService()
 
     var body: some View {
@@ -196,12 +197,26 @@ struct RecordingSessionView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("取消") {
-                        recorder.cancelRecording()
-                        live.finish()
-                        dismiss()
+                        if recorder.elapsedTime >= 1.5 || !recorder.waveformHistory.isEmpty {
+                            showCancelConfirm = true
+                        } else {
+                            recorder.cancelRecording()
+                            live.finish()
+                            dismiss()
+                        }
                     }
                     .disabled(isFinishing)
                 }
+            }
+            .confirmationDialog("放弃本次录音？", isPresented: $showCancelConfirm, titleVisibility: .visible) {
+                Button("放弃并删除", role: .destructive) {
+                    recorder.cancelRecording()
+                    live.finish()
+                    dismiss()
+                }
+                Button("继续录音", role: .cancel) {}
+            } message: {
+                Text("当前已录制 \(formatTime(recorder.elapsedTime))，放弃后将不会保留音频与预览文字。")
             }
             .onAppear {
                 if selectedLang != "auto",
